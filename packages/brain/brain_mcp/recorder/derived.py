@@ -105,11 +105,21 @@ def refresh(rebuild_fts: bool | None = None) -> dict:
     with write_conn() as c:
         c.execute(DIALECT_SQL)
         before = c.execute("SELECT count(*) FROM derived.messages").fetchone()[0]
+        # Incremental: only floor rows captured since the newest message (minus a
+        # 1-day safety margin; the anti-join keeps it idempotent). Without this
+        # every 60s tick re-parsed the whole floor — JSON over every raw line —
+        # which is what made the recorder's RAM and IO scale with total history.
+        # rebuild_fts=True (explicit `--fts`) still does a full pass.
+        watermark = (
+            "" if rebuild_fts else
+            "AND v.captured_at >= (SELECT coalesce(max(captured_at), TIMESTAMPTZ '1970-01-01') "
+            "FROM derived.messages) - INTERVAL 1 DAY "
+        )
         c.execute(
             "INSERT INTO derived.messages "
             "SELECT * FROM derived.v_messages_all v "
             "ANTI JOIN derived.messages m USING (msg_id) "
-            "WHERE v.text IS NOT NULL AND length(v.text) > 0"
+            "WHERE v.text IS NOT NULL AND length(v.text) > 0 " + watermark
         )
         total = c.execute("SELECT count(*) FROM derived.messages").fetchone()[0]
         grew = total > before

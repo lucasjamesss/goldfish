@@ -172,3 +172,35 @@ class TestHookDrain:
         assert fids == 1, "one identity per session across hook+scanner"
         assert n == len(lines), "no double-ingest"
         assert _lake(home).read_bytes() == b"".join(lines)
+
+
+class TestDuplicateSessionFiles:
+    def test_stub_with_same_session_does_not_spawn_generations(self, home):
+        """Regression (Nov 2026): a worktree stub sharing the session id made the
+        scanner alternate between the two origins, opening a full-copy generation
+        every 60s tick (9,015 generations, 89 GB lake, 95 GB DuckDB)."""
+        stub_dir = home["origin"].parent / "worktree-stub"
+        stub_dir.mkdir()
+        (stub_dir / f"{SESSION}.jsonl").write_bytes(b'{"type":"bridge-session"}\n')
+        for _ in range(4):
+            census = _scan()
+            assert "rewrite" not in census["cc_transcript"]
+        lake_dir = home["home"] / "lake" / "cc_transcript"
+        assert sorted(p.name for p in lake_dir.iterdir()) == [f"{SESSION}.jsonl"]
+        assert _lake(home).read_bytes() == home["origin"].read_bytes(), "largest origin wins"
+
+
+class TestDerivedRefresh:
+    def test_incremental_refresh_picks_up_appends(self, home):
+        from brain_mcp.recorder import derived
+
+        _scan()
+        first = derived.refresh(rebuild_fts=False)
+        assert derived.refresh(rebuild_fts=False)["new_messages"] == 0, "idempotent"
+        with open(home["origin"], "ab") as f:
+            f.write(b'{"type":"user","message":{"role":"user","content":"incremental probe"},'
+                    b'"timestamp":"2026-12-01T10:00:00Z"}\n')
+        _scan()
+        r = derived.refresh(rebuild_fts=False)
+        assert r["new_messages"] == 1
+        assert r["total"] == first["total"] + 1
