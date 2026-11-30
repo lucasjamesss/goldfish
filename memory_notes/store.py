@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,6 +13,18 @@ MEMORY_TYPES = ("user", "feedback", "project", "reference", "insight", "chat")
 # goldfish_recall) and insights are aggregated in PERSONA.md instead.
 INDEX_EXCLUDED_TYPES = ("chat", "insight")
 PERSONA_MAX_INSIGHTS = 5
+
+def _unquote(value: str) -> str:
+    """Strip YAML double/single quotes so descriptions read cleanly in MEMORY.md."""
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value[1:-1]
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.DOTALL)
 _LINK_RE = re.compile(r"\[\[([a-zA-Z0-9_-]+)\]\]")
@@ -36,7 +49,7 @@ class Note:
         frontmatter = (
             f"---\n"
             f"name: {self.name}\n"
-            f"description: {self.description}\n"
+            f"description: {json.dumps(self.description, ensure_ascii=False)}\n"
             f"metadata:\n"
             f"  type: {self.type}\n"
             f"  updated: {self.updated}\n"
@@ -65,7 +78,7 @@ class Note:
                 superseded_by = line.split(":", 1)[1].strip() or None
             elif ":" in line and not line.startswith(" "):
                 key, _, value = line.partition(":")
-                fields[key.strip()] = value.strip()
+                fields[key.strip()] = _unquote(value.strip())
         kwargs = dict(
             name=fields.get("name", path.stem if path else "unknown"),
             description=fields.get("description", ""),
