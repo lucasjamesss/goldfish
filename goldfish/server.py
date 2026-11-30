@@ -87,13 +87,47 @@ def goldfish_search(query: str, agent: Optional[str] = None, limit: int = 10) ->
     """
     try:
         brain_api = _brain_api()
-        result = brain_api.search(query, agent=agent, limit=limit)
+        # Over-fetch, then let recency break near-ties: a week-old decision should
+        # outrank month-old chatter that happens to share more keywords.
+        result = brain_api.search(query, agent=agent, limit=min(limit * 3, 60))
+        _rerank_by_recency(result, limit)
     except Exception as e:  # noqa: BLE001 - no brain data must not hide note matches
         result = {"error": f"transcript search unavailable: {e}"}
-    notes = _search_notes(query, limit)
-    if notes:
-        result["notes"] = notes
-    return result
+    notes = _search_notes(query, min(limit, 5))
+    if not notes:
+        return result
+    # Curated notes are hand-picked and current; raw transcript is evidence. Notes go first.
+    return {"notes_first": "curated notes below are the current record; transcript hits are supporting evidence",
+            "notes": notes, **result}
+
+
+RECENCY_HALF_LIFE_DAYS = 21
+
+
+def _rerank_by_recency(result: dict[str, Any], limit: int) -> None:
+    hits = result.get("hits")
+    if not isinstance(hits, list) or not hits:
+        return
+    now = datetime.now(timezone.utc)
+
+    def adjusted(h: dict[str, Any]) -> float:
+        rank = float(h.get("rank") or 0)
+        try:
+            ts = datetime.fromisoformat(str(h["citation"]["ts"]).replace(" ", "T"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            age = max((now - ts).total_seconds() / 86400, 0)
+        except Exception:  # noqa: BLE001 - undated hit keeps its plain rank, halved
+            return rank * 0.5
+        # Keyword rank still counts for half; the other half decays with age.
+        return rank * (0.5 + 0.5 * 0.5 ** (age / RECENCY_HALF_LIFE_DAYS))
+
+    for h in hits:
+        h["recency_rank"] = round(adjusted(h), 3)
+    hits.sort(key=lambda h: h["recency_rank"], reverse=True)
+    result["hits"] = hits[:limit]
+    if result.get("ranker"):
+        result["ranker"] = f"{result['ranker']} + recency (half-life {RECENCY_HALF_LIFE_DAYS}d)"
 
 
 def _brain_api():
@@ -113,16 +147,39 @@ def _brain_api():
 
 
 def _search_notes(query: str, limit: int) -> list[dict[str, Any]]:
-    """Notes containing every word of the query, newest first."""
-    words = query.lower().split()
-    hits = []
+    """Notes matching most of the query words, best match first, then newest.
+
+    A note need not contain every word (a real question rarely matches a note
+    verbatim): it must hit at least 60% of the meaningful words. Hits in the
+    name or description count double; superseded notes sink to the bottom.
+    """
+    words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2 and w not in _NOTE_STOP]
+    if not words:
+        return []
+    scored = []
     for n in _store.list():
-        text = f"{n.name} {n.description} {n.body}".lower()
-        if words and all(w in text for w in words):
-            hits.append(n)
-    hits.sort(key=lambda n: n.updated, reverse=True)
-    return [{"name": n.name, "type": n.type, "description": n.description,
-             "updated": n.updated, "body": n.body} for n in hits[:limit]]
+        head = f"{n.name} {n.description}".lower()
+        body = n.body.lower()
+        matched = [w for w in words if w in head or w in body]
+        if len(matched) / len(words) < 0.6:
+            continue
+        score = sum(2 if w in head else 1 for w in matched) / (2 * len(words))
+        scored.append((bool(n.superseded_by), -score, n))
+    scored.sort(key=lambda t: (t[0], t[1], _neg_date(t[2].updated)))
+    return [{"name": n.name, "type": n.type, "description": n.description, "updated": n.updated,
+             **({"superseded_by": n.superseded_by} if n.superseded_by else {}),
+             "body": n.body} for _, _, n in scored[:limit]]
+
+
+_NOTE_STOP = frozenset("the and for with that this what when where which who how was were are did does has have "
+                       "about from into our you your his her its not but can".split())
+
+
+def _neg_date(d: str) -> int:
+    try:
+        return -datetime.fromisoformat(d).toordinal()
+    except ValueError:
+        return 0
 
 
 @mcp.tool(title="Recent session-compression summaries", annotations={"readOnlyHint": True})
@@ -131,11 +188,19 @@ def goldfish_context(limit: int = 5) -> dict[str, Any]:
     db = config.claude_mem_db()
     if not context_bridge.is_available(db):
         return {"available": False, "reason": f"no claude-mem database at {db}"}
-    return {"available": True, "summaries": context_bridge.recent_session_summaries(db, limit=limit)}
+    fresh = context_bridge.freshness(db)
+    out: dict[str, Any] = {"available": True, "fresh": fresh["ok"], "newest_summary": fresh.get("newest_summary"),
+                           "age_days": fresh.get("age_days")}
+    if not fresh["ok"]:
+        # Stale summaries read as "what we did recently" and mislead. Say so before the data.
+        out["warning"] = fresh.get("reason")
+    out["summaries"] = context_bridge.recent_session_summaries(db, limit=limit)
+    return out
 
 
 @mcp.tool(title="Write a curated, durable memory note")
-def goldfish_remember(name: str, description: str, type: str, content: str) -> dict[str, Any]:
+def goldfish_remember(name: str, description: str, type: str, content: str,
+                      supersedes: Optional[list[str]] = None) -> dict[str, Any]:
     """Write a curated, durable memory note (user/feedback/project/reference/insight).
 
     Use this for facts worth carrying into future sessions — not for raw
@@ -146,10 +211,18 @@ def goldfish_remember(name: str, description: str, type: str, content: str) -> d
     the user (see goldfish_reflect) — distinct from type="user" (settled facts)
     because insights are interpretive and should be revisited/pruned over time,
     not treated as permanent truth.
+
+    `supersedes`: names of older notes this one replaces (e.g. a new "current
+    plan" retiring earlier plans). They stay on disk and searchable but leave
+    MEMORY.md, so outdated plans stop loading into every session.
     """
     note = Note(name=name, description=description, type=type, body=content)
     path = _store.write(note)
-    return {"written": str(path)}
+    out: dict[str, Any] = {"written": str(path)}
+    if supersedes:
+        out["superseded"] = [old for old in supersedes if _store.supersede(old, name)]
+        out["not_found"] = [old for old in supersedes if old not in out["superseded"]]
+    return out
 
 
 @mcp.tool(title="Save a summary of this conversation")
@@ -178,12 +251,18 @@ def goldfish_recall(name: Optional[str] = None, query: Optional[str] = None, typ
             note = _store.read(name)
         except FileNotFoundError as e:
             return {"error": str(e)}
-        return {"name": note.name, "description": note.description, "type": note.type, "body": note.body}
+        out = {"name": note.name, "description": note.description, "type": note.type, "body": note.body}
+        if note.superseded_by:
+            out["superseded_by"] = note.superseded_by
+            out["warning"] = f"superseded: read {note.superseded_by} for the current version"
+        return out
     if query:
         notes = _store.search(query)
     else:
         notes = _store.list(type=type)
-    return {"notes": [{"name": n.name, "description": n.description, "type": n.type} for n in notes]}
+    notes = sorted(notes, key=lambda n: bool(n.superseded_by))  # current notes first
+    return {"notes": [{"name": n.name, "description": n.description, "type": n.type,
+                       **({"superseded_by": n.superseded_by} if n.superseded_by else {})} for n in notes]}
 
 
 DEFAULT_REFLECTION_QUERIES = [
@@ -267,10 +346,11 @@ def goldfish_status() -> dict[str, Any]:
         status["brain"] = {"ok": False, "error": str(e)}
 
     db = config.claude_mem_db()
-    status["claude_mem"] = {"ok": context_bridge.is_available(db), "db_path": str(db)}
+    status["claude_mem"] = {**context_bridge.freshness(db), "db_path": str(db)}
 
     notes = _store.list()
-    status["memory_notes"] = {"ok": True, "count": len(notes), "root": str(_store.root)}
+    status["memory_notes"] = {"ok": True, "count": len(notes), "root": str(_store.root),
+                              "superseded": sum(1 for n in notes if n.superseded_by)}
     status["persona"] = {
         "insight_count": len(_store.list(type="insight")),
         "path": str(_store.persona_path),
