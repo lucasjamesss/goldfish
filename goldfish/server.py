@@ -1,7 +1,7 @@
 """Goldfish MCP server — one set of tools over three memory tiers:
 
   goldfish_search    -> brain (full transcript history, cited file+line+sha256)
-  goldfish_context   -> claude-mem (recent session-compression summaries)
+  goldfish_context   -> brain (newest sessions: opening ask + latest reply)
   goldfish_remember  -> memory_notes (write a curated, durable note)
   goldfish_recall    -> memory_notes (read/search curated notes)
   goldfish_save_chat -> memory_notes (conversation summary, for chat apps
@@ -36,7 +36,7 @@ mcp = MCPServer(
     instructions=(
         "One MCP server over three memory tiers for AI coding agents: "
         "goldfish_search (brain-mcp: full cited transcript history), "
-        "goldfish_context (claude-mem: recent session-compression summaries), "
+        "goldfish_context (brain-mcp: newest sessions, opening ask + latest reply), "
         "goldfish_remember/goldfish_recall (memory_notes: curated durable facts). "
         "\n\n"
         "Persona evaluation — entirely at your own discretion, never required: "
@@ -182,19 +182,26 @@ def _neg_date(d: str) -> int:
         return 0
 
 
-@mcp.tool(title="Recent session-compression summaries", annotations={"readOnlyHint": True})
+@mcp.tool(title="Recent sessions: what we have been doing", annotations={"readOnlyHint": True})
 def goldfish_context(limit: int = 5) -> dict[str, Any]:
-    """Recent session-compression summaries from claude-mem, if installed."""
+    """Newest Claude Code / Codex sessions from the transcript recorder, each with its
+    opening ask and latest reply. Old claude-mem summaries, if that archive still
+    exists, are appended and labelled as archive."""
+    out: dict[str, Any] = {}
+    try:
+        out["sessions"] = _brain_api().session_digests(limit=limit)["sessions"]
+        out["available"] = True
+    except Exception as e:  # noqa: BLE001 - surface backend failure, keep the archive path
+        out["available"] = False
+        out["reason"] = f"transcript recorder unavailable: {e}"
     db = config.claude_mem_db()
-    if not context_bridge.is_available(db):
-        return {"available": False, "reason": f"no claude-mem database at {db}"}
-    fresh = context_bridge.freshness(db)
-    out: dict[str, Any] = {"available": True, "fresh": fresh["ok"], "newest_summary": fresh.get("newest_summary"),
-                           "age_days": fresh.get("age_days")}
-    if not fresh["ok"]:
-        # Stale summaries read as "what we did recently" and mislead. Say so before the data.
-        out["warning"] = fresh.get("reason")
-    out["summaries"] = context_bridge.recent_session_summaries(db, limit=limit)
+    if context_bridge.is_available(db):
+        fresh = context_bridge.freshness(db)
+        out["claude_mem_archive"] = {
+            "note": "claude-mem is retired; these summaries are a frozen archive, not recent context",
+            "newest_summary": fresh.get("newest_summary"),
+            "summaries": context_bridge.recent_session_summaries(db, limit=min(limit, 3)),
+        }
     return out
 
 
@@ -346,7 +353,10 @@ def goldfish_status() -> dict[str, Any]:
         status["brain"] = {"ok": False, "error": str(e)}
 
     db = config.claude_mem_db()
-    status["claude_mem"] = {**context_bridge.freshness(db), "db_path": str(db)}
+    # claude-mem is retired (stopped writing 9 Nov 2026, removed 1 Dec 2026). Its DB,
+    # if kept, is an archive: report it, but it is not a health failure.
+    status["claude_mem"] = {"retired": True, "archive_present": context_bridge.is_available(db),
+                            "db_path": str(db)}
 
     notes = _store.list()
     status["memory_notes"] = {"ok": True, "count": len(notes), "root": str(_store.root),

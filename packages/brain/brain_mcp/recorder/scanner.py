@@ -26,7 +26,17 @@ _SESSION_PATTERNS = {
 }
 
 
+# Claude Code subagents write <session-uuid>/subagents/agent-<id>.jsonl. The file
+# name carries no uuid, so they were all skipped (370 files on 2026-12-01). Each
+# gets its own floor identity "<parent-uuid>_agent-<id>": one ingest state per file.
+_CC_SUBAGENT = re.compile(rf"({_UUID})/subagents/(agent-[0-9A-Za-z]+)\.jsonl$")
+
+
 def session_from_filename(lane: str, path: Path) -> str | None:
+    if lane == "cc_transcript":
+        m = _CC_SUBAGENT.search(path.as_posix())
+        if m:
+            return f"{m.group(1)}_{m.group(2)}"
     pat = _SESSION_PATTERNS.get(lane)
     if pat:
         m = pat.search(path.name)

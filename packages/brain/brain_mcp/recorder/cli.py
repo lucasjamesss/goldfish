@@ -199,6 +199,18 @@ def cmd_redact(args) -> int:
     return 0
 
 
+def cmd_redact_secrets(args) -> int:
+    """Mask secret values (by scan id) in origin + lake + DuckDB. Dry run by default."""
+    _init()
+    from .redact import redact_values
+
+    rep = redact_values(args.ids, apply=args.apply, reason=args.reason)
+    print(json.dumps(rep, indent=2, default=str))
+    if not args.apply:
+        print("dry run — nothing changed. Rotate the secrets first, then re-run with --apply.")
+    return 0
+
+
 def cmd_migrate_v1(args) -> int:
     _init()
     from .floor_db import write_conn
@@ -284,6 +296,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lines", nargs=2, type=int, required=True, metavar=("FROM", "TO"))
     p.add_argument("--reason", required=True)
     p.set_defaults(fn=cmd_redact)
+
+    p = sub.add_parser("redact-secrets", help="mask secret values by scan id everywhere (dry run by default)")
+    p.add_argument("ids", nargs="+", help="finding ids from 'brain-mcp scan-secrets'")
+    p.add_argument("--apply", action="store_true", help="actually overwrite (default: dry run)")
+    p.add_argument("--reason", default="rotated credential")
+    p.set_defaults(fn=cmd_redact_secrets)
 
     p = sub.add_parser("migrate-v1", help="import v1 all_conversations.parquet (marked v1_derived)")
     p.add_argument("parquet")
