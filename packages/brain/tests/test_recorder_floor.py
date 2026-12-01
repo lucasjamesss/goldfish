@@ -240,12 +240,17 @@ class TestSubagentTranscripts:
         sub.write_bytes(
             b'{"isSidechain":true,"agentId":"a1b2c3d4e5f6","type":"user","message":{"role":"user",'
             b'"content":"research the quokkafern supply chain"},"timestamp":"2026-12-01T10:00:00Z"}\n')
+        wf = parent / "workflows" / "wf_9f8e7d6c-1a2"
+        wf.mkdir(parents=True)
+        (wf / "agent-0011aabb.jsonl").write_bytes(sub.read_bytes())
         census = _scan()["cc_transcript"]
-        assert census.get("first") == 2 and "skipped_no_session_id" not in census
+        assert census.get("first") == 3 and "skipped_no_session_id" not in census
+        assert (home["home"] / "lake" / "cc_transcript" /
+                f"{SESSION}_wf_9f8e7d6c-1a2_agent-0011aabb.jsonl").exists()
         lake = home["home"] / "lake" / "cc_transcript" / f"{SESSION}_agent-a1b2c3d4e5f6.jsonl"
         assert lake.read_bytes() == sub.read_bytes()
         derived.refresh()
         hits = api.search("quokkafern")["hits"]
-        assert len(hits) == 1
+        assert len(hits) == 2
         c = hits[0]["citation"]
         assert c["agent"] == "claude-code-subagent" and c["sha256"], "citation resolves to the lake"
