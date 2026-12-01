@@ -41,7 +41,7 @@ Three different jobs, three different tools, one thing you actually call:
 | Tier | Tool | What it answers | Backing store |
 |---|---|---|---|
 | Transcript history | `goldfish_search` | "did we ever discuss X" — cited, never hallucinated | [brain-mcp](https://github.com/mordechaipotash/brain-mcp)'s DuckDB + append-only JSONL lake |
-| Session context | `goldfish_context` | "what was I just doing" — recent auto-generated summaries | [claude-mem](https://github.com/thedotmack/claude-mem)'s SQLite store (read-only) |
+| Session context | `goldfish_context` | "what was I just doing" — newest sessions, opening ask + latest reply | brain-mcp's `derived.messages` (always current); an old [claude-mem](https://github.com/thedotmack/claude-mem) SQLite store, if present, is appended as a labelled archive |
 | Curated notes | `goldfish_remember` / `goldfish_recall` | "what do we know about this user/project" — small, hand-picked, durable | plain frontmatter markdown, this repo |
 | Chat summaries | `goldfish_save_chat` | "what did we talk about last week" in chat apps that keep no transcripts on disk | same markdown store, `type: chat` |
 | Everything | `goldfish_status` | is each tier actually installed and healthy | aggregates all three |
@@ -187,7 +187,6 @@ Rough priority order, none of this started yet unless marked:
 - [x] `uninstall.sh` — clean removal (hooks, scheduler, Claude Code + desktop registration); notes and history are kept
 - [ ] `goldfish uninstall` as a CLI subcommand, so it works without the script
 - [ ] Package goldfish as an installable Claude Code plugin (marketplace `.mcp.json` + `hooks.json`) instead of raw MCP config editing
-- [ ] Optional claude-mem auto-install path in `install.sh`, for people who want `goldfish_context` populated out of the box
 - [ ] `goldfish_remember` commits `memory_notes/` to a local git repo automatically, so curated notes get real version history
 - [ ] Semantic (embedding) search over curated notes and recent context, not just brain's BM25 over raw transcript
 - [ ] Surface brain's other capture lanes (Cursor, ChatGPT, Pi) through `goldfish_status` more prominently — the data's already there, just under-exposed

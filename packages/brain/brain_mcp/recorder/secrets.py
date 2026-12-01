@@ -23,13 +23,20 @@ from .paths import brain_home, lake_dir
 from .floor_db import read_conn
 
 # shape -> (compiled pattern, human name)
+# Fixed-length shapes are anchored on both sides: without the lookarounds every
+# base64 image and every Codex "encrypted_content" blob eventually contains
+# "AKIA" + 16 capitals or "gho_" + 36 alphanumerics by chance. Measured
+# 2026-12-01: all 7 AWS and all 4 GitHub "findings" in the floor were that.
+# A JSON escape ("\nAKIA…") leaves a letter before the token; still a boundary.
+_L = r"(?:(?<![0-9A-Za-z+/_\-])|(?<=\\[nrt]))"
+_R = r"(?![0-9A-Za-z+/_\-])"
 PATTERNS: dict[str, re.Pattern[str]] = {
-    "github_pat": re.compile(r"ghp_[0-9A-Za-z]{36}"),
-    "github_oauth": re.compile(r"gho_[0-9A-Za-z]{36}"),
-    "supabase_pat": re.compile(r"sbp_[0-9a-f]{40}"),
+    "github_pat": re.compile(_L + r"ghp_[0-9A-Za-z]{36}" + _R),
+    "github_oauth": re.compile(_L + r"gho_[0-9A-Za-z]{36}" + _R),
+    "supabase_pat": re.compile(_L + r"sbp_[0-9a-f]{40}" + _R),
     "anthropic_key": re.compile(r"sk-ant-api03-[0-9A-Za-z_\-]{40,}"),
     "openai_key": re.compile(r"sk-proj-[0-9A-Za-z_\-]{40,}"),
-    "aws_access_key": re.compile(r"AKIA[0-9A-Z]{16}"),
+    "aws_access_key": re.compile(_L + r"AKIA[0-9A-Z]{16}" + _R),
     "slack_token": re.compile(r"xox[bpsa]-[0-9A-Za-z\-]{20,}"),
     "private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     "jwt": re.compile(r"eyJhbGciOi[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]{10,}"),
