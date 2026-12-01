@@ -39,7 +39,8 @@ def _lanes() -> list[dict]:
     return [dict(zip(["lane", "agent", "mode", "root_glob", "enabled"], r)) for r in rows]
 
 
-_AGENT_LANE = {"claude-code": "cc_transcript", "codex": "codex_rollout", "pi": "pi_session"}
+_AGENT_LANE = {"claude-code": "cc_transcript", "claude-code-subagent": "cc_transcript",
+               "codex": "codex_rollout", "pi": "pi_session"}
 
 
 def _lake_rel(agent: str, session: str, gen: int) -> str:
@@ -198,6 +199,32 @@ def sessions(date: str | None = None, agent: str | None = None, limit: int = 50)
          "first_ts": str(r[3]), "last_ts": str(r[4]),
          "n_messages": r[5], "n_user_turns": r[6]} for r in rows],
         "note": None if rows else "0 sessions matched — scope: derived.messages, filters as given"}
+
+
+def session_digests(limit: int = 5, chars: int = 400) -> dict:
+    """Newest main sessions (subagents excluded), each with its opening ask and its
+    latest reply — a cheap "what have we been doing" built from the floor itself,
+    so it can never go stale the way a separate summariser can."""
+    with read_conn() as c:
+        rows = c.execute(
+            "SELECT agent, session_id, max(witness_gen), CAST(min(event_time) AS VARCHAR), "
+            "CAST(max(event_time) AS VARCHAR), count(*), "
+            "arg_min(text, event_time) FILTER (WHERE role = 'user'), "
+            "arg_max(text, event_time) FILTER (WHERE role = 'assistant') "
+            "FROM derived.messages WHERE agent <> 'claude-code-subagent' AND event_time IS NOT NULL "
+            f"GROUP BY 1, 2 ORDER BY 5 DESC LIMIT {int(limit)}").fetchall()
+
+    def clip(t: str | None) -> str | None:
+        if t is None:
+            return None
+        t = " ".join(t.split())
+        return t if len(t) <= chars else t[:chars] + "…"
+
+    env = _envelope("derived.messages: newest sessions, first user turn + last assistant turn")
+    return {**env, "sessions": [
+        {"agent": r[0], "session_id": r[1], "file": _lake_rel(r[0], r[1], r[2]),
+         "first_ts": r[3], "last_ts": r[4], "n_messages": r[5],
+         "opening_ask": clip(r[6]), "latest_reply": clip(r[7])} for r in rows]}
 
 
 # ── 5. health ─────────────────────────────────────────────────────────────────

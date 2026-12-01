@@ -3,13 +3,26 @@
 The floor stays schema-free; each VIEW alone knows one agent's vocabulary
 (bob's v_jsonl_cc pattern — and raw payload stays reachable through the floor).
 derived.messages is rebuilt idempotently (anti-join append); the FTS index is
-NOT incremental (docs-measured) → rebuilt only when messages grew, debounced
-by the caller (P3: ~10s at 74k rows — fine at >=5min cadence, hot at 60s).
+NOT incremental (docs-measured) → rebuilt only when messages grew, at most once
+per BRAIN_FTS_MIN_INTERVAL (default 600s); search_fts covers the unindexed tail.
 """
 
 from __future__ import annotations
 
+import os
+
 from .floor_db import write_conn, read_conn
+
+
+def _fts_min_interval() -> int:
+    """Seconds between automatic FTS rebuilds (BRAIN_FTS_MIN_INTERVAL, default 600).
+    A rebuild holds the write lock; at the 60s tick it ran on 1 in 3 ticks and
+    made searches wait. Messages newer than the last build are still found by
+    search_fts's unindexed-tail scan."""
+    try:
+        return max(0, int(os.environ.get("BRAIN_FTS_MIN_INTERVAL", "600")))
+    except ValueError:
+        return 600
 
 DIALECT_SQL = """
 CREATE SCHEMA IF NOT EXISTS dialects;
@@ -73,12 +86,12 @@ CREATE OR REPLACE MACRO derived.text_of(content) AS
 
 CREATE OR REPLACE VIEW derived.v_messages_all AS
 SELECT 'cc:'||session_id||':'||witness_gen||':'||line_no AS msg_id,
-       'claude-code' AS agent, session_id, role, model,
+       CASE WHEN coalesce(is_sidechain, false) THEN 'claude-code-subagent'
+            ELSE 'claude-code' END AS agent, session_id, role, model,
        derived.text_of(content) AS text, event_time, captured_at,
        file_id, witness_gen, line_no
 FROM dialects.v_cc
-WHERE ev_type IN ('user','assistant') AND NOT coalesce(is_sidechain, false)
-  AND role IN ('user','assistant')
+WHERE ev_type IN ('user','assistant') AND role IN ('user','assistant')
 UNION ALL BY NAME
 SELECT 'codex:'||session_id||':'||witness_gen||':'||line_no,
        'codex', session_id, role, NULL AS model,
@@ -94,6 +107,9 @@ WHERE ev_type='message' AND role IN ('user','assistant');
 
 CREATE TABLE IF NOT EXISTS derived.messages AS
   SELECT * FROM derived.v_messages_all WITH NO DATA;
+
+-- when the FTS index was last built and how many rows it covered
+CREATE TABLE IF NOT EXISTS derived.fts_meta (built_at TIMESTAMPTZ NOT NULL, n_rows BIGINT NOT NULL);
 """
 
 
@@ -122,11 +138,24 @@ def refresh(rebuild_fts: bool | None = None) -> dict:
             "WHERE v.text IS NOT NULL AND length(v.text) > 0 " + watermark
         )
         total = c.execute("SELECT count(*) FROM derived.messages").fetchone()[0]
-        grew = total > before
-        do_fts = grew if rebuild_fts is None else rebuild_fts
+        if rebuild_fts is None:
+            meta = c.execute(
+                "SELECT n_rows, epoch(now()) - epoch(built_at) FROM derived.fts_meta "
+                "ORDER BY built_at DESC LIMIT 1").fetchone()
+            has_index = c.execute(
+                "SELECT count(*) FROM duckdb_schemas() WHERE schema_name = 'fts_derived_messages'"
+            ).fetchone()[0] > 0
+            if meta is None or not has_index:
+                do_fts = total > 0  # first build, or index missing: build now
+            else:
+                do_fts = total != meta[0] and meta[1] >= _fts_min_interval()
+        else:
+            do_fts = rebuild_fts
         if do_fts:
             c.execute("INSTALL fts; LOAD fts;")
             c.execute("PRAGMA create_fts_index('derived.messages', 'msg_id', 'text', overwrite=1)")
+            c.execute("DELETE FROM derived.fts_meta")
+            c.execute("INSERT INTO derived.fts_meta VALUES (now(), ?)", [total])
     return {"new_messages": total - before, "total": total, "fts_rebuilt": bool(do_fts)}
 
 
@@ -156,4 +185,34 @@ def search_fts(query: str, limit: int = 10, min_rank: float = 0.0,
         ).fetchall()
         cols = ["msg_id","agent","session_id","role","model","text","event_time",
                 "captured_at","file_id","witness_gen","line_no","rank"]
-    return [dict(zip(cols, r)) for r in rows]
+        hits = [dict(zip(cols, r)) for r in rows]
+        if len(hits) < limit:
+            hits += _unindexed_tail(c, query, limit - len(hits), min_rank, hits, where, params[1:])
+    return hits
+
+
+def _unindexed_tail(c, query: str, n: int, min_rank: float, hits: list[dict],
+                    where: list[str], extra_params: list) -> list[dict]:
+    """Messages captured after the last FTS build are invisible to match_bm25.
+    Match them by plain term containment (every term, case-insensitive). The set
+    is small: at most one rebuild interval of new messages."""
+    terms = [t for t in query.lower().split() if t]
+    try:  # epoch, not TIMESTAMPTZ: fetching a TIMESTAMPTZ into Python needs pytz
+        built = c.execute("SELECT epoch(max(built_at)) FROM derived.fts_meta").fetchone()[0]
+    except Exception:  # pre-upgrade DB without fts_meta: index covers everything
+        return []
+    if not terms or built is None:
+        return []
+    seen = {h["msg_id"] for h in hits}
+    rank = max(min_rank, min((h["rank"] for h in hits), default=1.0))
+    conds = ["epoch(captured_at) > ?"] + ["contains(lower(text), ?)"] * len(terms) + where
+    rows = c.execute(
+        "SELECT msg_id, agent, session_id, role, model, text, CAST(event_time AS VARCHAR), "
+        "CAST(captured_at AS VARCHAR), file_id, witness_gen, line_no FROM derived.messages "
+        f"WHERE {' AND '.join(conds)} ORDER BY captured_at DESC LIMIT {int(n) + len(seen)}",
+        [built, *terms, *extra_params],
+    ).fetchall()
+    cols = ["msg_id","agent","session_id","role","model","text","event_time",
+            "captured_at","file_id","witness_gen","line_no"]
+    out = [{**dict(zip(cols, r)), "rank": rank} for r in rows if r[0] not in seen]
+    return out[:n]
