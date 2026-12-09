@@ -19,9 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-This license covers goldfish's own code (the `goldfish/` and `memory_notes/`
-packages, and the repo's build/docs). Vendored third-party subprojects under
-`packages/` carry their own upstream licenses — see ATTRIBUTION.md.
