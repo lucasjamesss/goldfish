@@ -30,3 +30,9 @@ def test_a_command_is_required():
     with pytest.raises(SystemExit) as exc:
         cli.main([])
     assert exc.value.code == 2
+
+
+def test_help_describes_the_tool(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    assert "MCP server" in capsys.readouterr().out

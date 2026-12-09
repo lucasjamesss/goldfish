@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 from goldfish import desktop_config
 
@@ -38,3 +40,14 @@ def test_unregister_when_not_registered(tmp_path, capsys):
     assert "was not registered" in capsys.readouterr().out
     desktop_config.unregister(tmp_path / "missing.json")
     assert "nothing to remove" in capsys.readouterr().out
+
+
+def test_command_line_usage(tmp_path):
+    cfg = tmp_path / "claude_desktop_config.json"
+    run = [sys.executable, "-m", "goldfish.desktop_config"]
+    bad = subprocess.run(run, capture_output=True, text=True)
+    assert bad.returncode == 1 and "Usage:" in bad.stderr
+    assert subprocess.run([*run, str(cfg), "/opt/uv", "/opt/goldfish"], capture_output=True).returncode == 0
+    assert json.loads(cfg.read_text()) == {"mcpServers": {"goldfish": ENTRY}}
+    assert subprocess.run([*run, "--remove", str(cfg)], capture_output=True).returncode == 0
+    assert json.loads(cfg.read_text()) == {"mcpServers": {}}

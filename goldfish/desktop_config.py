@@ -45,7 +45,10 @@ def unregister(cfg: Path) -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--remove":
-        unregister(Path(sys.argv[2]))
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--remove":
+        unregister(Path(args[1]))
+    elif len(args) == 3 and not args[0].startswith("-"):
+        register(Path(args[0]), args[1], args[2])
     else:
-        register(Path(sys.argv[1]), sys.argv[2], sys.argv[3])
+        sys.exit(__doc__.strip())

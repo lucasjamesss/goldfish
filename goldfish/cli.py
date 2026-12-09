@@ -1,3 +1,5 @@
+"""goldfish command line: run the MCP server, or use the memory tools from a shell."""
+
 from __future__ import annotations
 
 import argparse
