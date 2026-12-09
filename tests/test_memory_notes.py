@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import pytest
+
+from memory_notes.store import PERSONA_MAX_INSIGHTS, Note
+
+
+def test_note_round_trip():
+    note = Note(name="setup", description="How the dev env is set up", type="project",
+                body="Use uv.\n\nSee [[tooling]].")
+    parsed = Note.from_markdown(note.to_markdown())
+    assert (parsed.name, parsed.description, parsed.type) == ("setup", "How the dev env is set up", "project")
+    assert parsed.body == "Use uv.\n\nSee [[tooling]]."
+    assert parsed.updated == note.updated
+    assert parsed.links() == ["tooling"]
+
+
+def test_from_markdown_requires_frontmatter():
+    with pytest.raises(ValueError, match="no frontmatter"):
+        Note.from_markdown("just text")
+
+
+def test_write_read_and_index(store):
+    path = store.write(Note(name="setup", description="Dev env", type="project", body="Use uv."))
+    assert path == store.root / "setup.md"
+    assert store.read("setup").body == "Use uv."
+    assert "- [setup](setup.md) — Dev env" in store.index_path.read_text()
+
+
+def test_write_rejects_unknown_type(store):
+    with pytest.raises(ValueError, match="type must be one of"):
+        store.write(Note(name="x", description="d", type="fact", body="b"))
+
+
+def test_read_missing_note(store):
+    with pytest.raises(FileNotFoundError):
+        store.read("missing")
+
+
+def test_index_leaves_out_chat_and_insight_notes(store):
+    store.write(Note(name="pref", description="Prefers short answers", type="user", body="b"))
+    store.write(Note(name="chat-1", description="A chat", type="chat", body="b"))
+    store.write(Note(name="pattern", description="A pattern", type="insight", body="b"))
+    index = store.index_path.read_text()
+    assert "[pref]" in index
+    assert "chat-1" not in index
+    assert "pattern" not in index
+
+
+def test_persona_keeps_the_newest_insights(store):
+    days = range(1, PERSONA_MAX_INSIGHTS + 3)
+    for day in days:
+        store.write(Note(name=f"insight-{day:02d}", description=f"pattern {day}", type="insight",
+                         body=f"evidence {day}", updated=f"2026-01-{day:02d}"))
+    persona = store.persona_path.read_text()
+    newest, oldest = days[-1], days[0]
+    kept = [f"## insight-{d:02d}" for d in days[-PERSONA_MAX_INSIGHTS:]]
+    assert all(heading in persona for heading in kept)
+    assert f"## insight-{oldest:02d}" not in persona
+    assert persona.index(f"## insight-{newest:02d}") < persona.index(kept[0])
+
+
+def test_list_skips_generated_and_malformed_files(store):
+    store.write(Note(name="a", description="d", type="project", body="b"))
+    (store.root / "scratch.md").write_text("no frontmatter here")
+    assert [n.name for n in store.list()] == ["a"]
+
+
+def test_list_filters_by_type(store):
+    store.write(Note(name="a", description="d", type="project", body="b"))
+    store.write(Note(name="b", description="d", type="user", body="b"))
+    assert [n.name for n in store.list(type="user")] == ["b"]
+
+
+def test_search_matches_name_description_and_body(store):
+    store.write(Note(name="deploys", description="How releases go out", type="project", body="Tag, then push."))
+    assert [n.name for n in store.search("DEPLOY")] == ["deploys"]
+    assert [n.name for n in store.search("releases")] == ["deploys"]
+    assert [n.name for n in store.search("push")] == ["deploys"]
+    assert store.search("nothing like this") == []
+
+
+def test_delete(store):
+    store.write(Note(name="a", description="d", type="project", body="b"))
+    assert store.delete("a") is True
+    assert not (store.root / "a.md").exists()
+    assert "a.md" not in store.index_path.read_text()
+    assert store.delete("a") is False
