@@ -75,7 +75,7 @@ start of a conversation and `goldfish_save_chat` before it ends.
 ### One command (macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lucasjamesss/goldfish/764686f07862d323ff46a9dd7b0485fdccbb3840/install.sh | GOLDFISH_REF=764686f07862d323ff46a9dd7b0485fdccbb3840 bash
+curl -fsSL https://raw.githubusercontent.com/lucasjamesss/goldfish/972727906e40ec39bde4d369fbd58444876c6023/install.sh | GOLDFISH_REF=972727906e40ec39bde4d369fbd58444876c6023 bash
 ```
 
 The command is pinned to one commit, so later pushes to this repository cannot change what it
