@@ -1,0 +1,2 @@
+# Vendored upstream projects: leave them out of GitHub's language statistics.
+packages/** linguist-vendored
