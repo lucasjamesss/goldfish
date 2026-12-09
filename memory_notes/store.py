@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -13,6 +14,18 @@ MEMORY_TYPES = ("user", "feedback", "project", "reference", "insight", "chat")
 INDEX_EXCLUDED_TYPES = ("chat", "insight")
 PERSONA_MAX_INSIGHTS = 5
 
+def _unquote(value: str) -> str:
+    """Strip YAML double/single quotes so descriptions read cleanly in MEMORY.md."""
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value[1:-1]
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.DOTALL)
 _LINK_RE = re.compile(r"\[\[([a-zA-Z0-9_-]+)\]\]")
 
@@ -25,6 +38,9 @@ class Note:
     body: str
     path: Path | None = None
     updated: str = field(default_factory=lambda: datetime.now(timezone.utc).date().isoformat())
+    # Name of the note that replaced this one. A superseded note stays on disk and
+    # searchable, but drops out of MEMORY.md so stale plans stop loading every session.
+    superseded_by: str | None = None
 
     def links(self) -> list[str]:
         return _LINK_RE.findall(self.body)
@@ -33,11 +49,12 @@ class Note:
         frontmatter = (
             f"---\n"
             f"name: {self.name}\n"
-            f"description: {self.description}\n"
+            f"description: {json.dumps(self.description, ensure_ascii=False)}\n"
             f"metadata:\n"
             f"  type: {self.type}\n"
             f"  updated: {self.updated}\n"
-            f"---\n\n"
+            + (f"  superseded_by: {self.superseded_by}\n" if self.superseded_by else "")
+            + f"---\n\n"
         )
         return frontmatter + self.body.strip() + "\n"
 
@@ -50,15 +67,18 @@ class Note:
         fields: dict[str, str] = {}
         note_type = "reference"
         updated = None
+        superseded_by = None
         for line in header.splitlines():
             line = line.strip()
             if line.startswith("type:"):
                 note_type = line.split(":", 1)[1].strip()
             elif line.startswith("updated:"):
                 updated = line.split(":", 1)[1].strip()
+            elif line.startswith("superseded_by:"):
+                superseded_by = line.split(":", 1)[1].strip() or None
             elif ":" in line and not line.startswith(" "):
                 key, _, value = line.partition(":")
-                fields[key.strip()] = value.strip()
+                fields[key.strip()] = _unquote(value.strip())
         kwargs = dict(
             name=fields.get("name", path.stem if path else "unknown"),
             description=fields.get("description", ""),
@@ -68,6 +88,8 @@ class Note:
         )
         if updated:
             kwargs["updated"] = updated
+        if superseded_by:
+            kwargs["superseded_by"] = superseded_by
         return cls(**kwargs)
 
 
@@ -163,6 +185,38 @@ class MemoryStore:
         self._rebuild_persona()
         return True
 
+    def supersede(self, old: str, new: str) -> bool:
+        """Mark note `old` as replaced by `new`. Edits one frontmatter line in place
+        (the rest of the file is untouched) and drops `old` from MEMORY.md."""
+        path = self._slug_path(old)
+        if old == new or not path.exists():
+            return False
+        m = _FRONTMATTER_RE.match(path.read_text())
+        if not m:
+            return False
+        header, body = m.groups()
+        lines = [ln for ln in header.splitlines() if not ln.strip().startswith("superseded_by:")]
+        if not any(ln.strip() == "metadata:" for ln in lines):
+            lines.append("metadata:")
+        lines.append(f"  superseded_by: {new}")
+        path.write_text("---\n" + "\n".join(lines) + "\n---\n\n" + body.strip() + "\n")
+        self._rebuild_index()
+        return True
+
+    def unsupersede(self, name: str) -> bool:
+        """Undo supersede: the note returns to MEMORY.md."""
+        path = self._slug_path(name)
+        if not path.exists():
+            return False
+        m = _FRONTMATTER_RE.match(path.read_text())
+        if not m:
+            return False
+        header, body = m.groups()
+        lines = [ln for ln in header.splitlines() if not ln.strip().startswith("superseded_by:")]
+        path.write_text("---\n" + "\n".join(lines) + "\n---\n\n" + body.strip() + "\n")
+        self._rebuild_index()
+        return True
+
     def list(self, type: str | None = None) -> list[Note]:
         notes = []
         for path in sorted(self.root.glob("*.md")):
@@ -186,7 +240,7 @@ class MemoryStore:
     def _rebuild_index(self) -> None:
         lines = ["# Memory index", ""]
         for note in self.list():
-            if note.type in INDEX_EXCLUDED_TYPES:
+            if note.type in INDEX_EXCLUDED_TYPES or note.superseded_by:
                 continue
             lines.append(f"- [{note.name}]({note.path.name}) — {note.description}")
         self.index_path.write_text("\n".join(lines) + "\n")
