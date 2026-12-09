@@ -25,12 +25,31 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from . import config
 from . import context_bridge
 from memory_notes import MemoryStore, Note
 
-mcp = MCPServer(
+
+class _MCPServer(MCPServer):
+    """MCPServer that tells the model why a call was rejected.
+
+    The SDK replaces the text of any exception it does not expect with "Error executing
+    tool <name>". goldfish raises ValueError for bad arguments (an unknown note type, an
+    unsafe note name), and the model needs that text to retry with valid ones.
+    """
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        try:
+            return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError as e:
+            if isinstance(e.__cause__, ValueError):
+                raise ToolError(f"Error executing tool {name}: {e.__cause__}") from e.__cause__
+            raise
+
+
+mcp = _MCPServer(
     "goldfish",
     title="goldfish — unified memory",
     instructions=(

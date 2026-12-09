@@ -88,6 +88,33 @@ but rarely — it's a reference, not a script for narrating you back to
 yourself.
 """
 
+# Files the store generates itself. Compared case-insensitively because the default
+# macOS filesystem is case-insensitive: a note named "memory" would overwrite MEMORY.md.
+_RESERVED_NAMES = frozenset({"memory", "persona"})
+
+
+def check_name(name: str) -> str:
+    """Return `name` if it is safe to use as a note's file name, else raise ValueError.
+
+    Names usually come from a model's tool call, so they are untrusted input: a name
+    like "../../.claude/CLAUDE" must not read or write a file outside the store.
+    """
+    if (
+        not name
+        or name != name.strip()
+        or name.startswith(".")
+        or "/" in name
+        or "\\" in name
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        or name.lower() in _RESERVED_NAMES
+        or len(name.encode()) > 200
+    ):
+        raise ValueError(
+            f"invalid note name {name!r}: use a plain file name such as 'project-setup' "
+            "(no slashes, no leading dot, not MEMORY or PERSONA)"
+        )
+    return name
+
 
 class MemoryStore:
     """A directory of Note files plus two generated aggregate views.
@@ -107,12 +134,15 @@ class MemoryStore:
         self.persona_path = self.root / "PERSONA.md"
 
     def _slug_path(self, name: str) -> Path:
-        return self.root / f"{name}.md"
+        return self.root / f"{check_name(name)}.md"
 
     def write(self, note: Note) -> Path:
         if note.type not in MEMORY_TYPES:
             raise ValueError(f"type must be one of {MEMORY_TYPES}, got {note.type!r}")
         path = self._slug_path(note.name)
+        # The description is one line in the frontmatter and in MEMORY.md; a newline
+        # would add lines to both.
+        note.description = " ".join(note.description.split())
         path.write_text(note.to_markdown())
         self._rebuild_index()
         self._rebuild_persona()

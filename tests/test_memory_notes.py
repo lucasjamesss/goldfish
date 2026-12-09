@@ -86,3 +86,31 @@ def test_delete(store):
     assert not (store.root / "a.md").exists()
     assert "a.md" not in store.index_path.read_text()
     assert store.delete("a") is False
+
+
+@pytest.mark.parametrize("name", [
+    "../escaped", "../../.claude/CLAUDE", "sub/dir", "back\\slash", "/etc/passwd", ".hidden", "..",
+    "", " padded", "line\nbreak", "MEMORY", "persona", "x" * 201,
+])
+def test_unsafe_names_are_rejected(store, name):
+    with pytest.raises(ValueError, match="invalid note name"):
+        store.write(Note(name=name, description="d", type="project", body="b"))
+    with pytest.raises(ValueError, match="invalid note name"):
+        store.read(name)
+    with pytest.raises(ValueError, match="invalid note name"):
+        store.delete(name)
+    assert sorted(p.name for p in store.root.parent.rglob("*") if p.is_file()) == []
+
+
+@pytest.mark.parametrize("name", ["project-setup", "user_prefs", "v2.notes", "Mixed Case 3", "café"])
+def test_ordinary_names_work(store, name):
+    store.write(Note(name=name, description="d", type="project", body="b"))
+    assert store.read(name).name == name
+
+
+def test_description_is_kept_on_one_line(store):
+    store.write(Note(name="a", description="first line\nname: hijacked\n\n- [x](x.md)", type="project", body="b"))
+    note = store.read("a")
+    assert note.name == "a"
+    assert note.description == "first line name: hijacked - [x](x.md)"
+    assert store.index_path.read_text().splitlines()[2:] == ["- [a](a.md) — first line name: hijacked - [x](x.md)"]

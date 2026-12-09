@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+
 EXPECTED_TOOLS = {
     "goldfish_search", "goldfish_context", "goldfish_remember", "goldfish_save_chat",
     "goldfish_recall", "goldfish_reflect", "goldfish_persona", "goldfish_status",
@@ -78,3 +80,39 @@ def test_status(server):
     assert status["claude_mem"]["ok"] is False
     assert status["memory_notes"]["count"] == 1
     assert status["persona"]["insight_count"] == 0
+
+
+def test_unsafe_note_name_is_refused_with_a_reason(server, tmp_path):
+    args = {"name": "../../.claude/CLAUDE", "description": "d", "type": "project", "content": "c"}
+    try:
+        asyncio.run(server.mcp.call_tool("goldfish_remember", args))
+    except ToolError as e:
+        assert not isinstance(e, UnexpectedToolError)
+        assert "invalid note name" in str(e)
+    else:
+        raise AssertionError("goldfish_remember accepted a path as a note name")
+    assert not list(tmp_path.rglob("CLAUDE.md"))
+
+
+def test_bad_note_type_is_refused_with_a_reason(server):
+    args = {"name": "a", "description": "d", "type": "fact", "content": "c"}
+    try:
+        asyncio.run(server.mcp.call_tool("goldfish_remember", args))
+    except ToolError as e:
+        assert not isinstance(e, UnexpectedToolError)
+        assert "type must be one of" in str(e)
+    else:
+        raise AssertionError("goldfish_remember accepted an unknown type")
+
+
+def test_other_crashes_stay_generic(server, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("internal detail")
+
+    monkeypatch.setattr(server._store, "list", boom)
+    try:
+        asyncio.run(server.mcp.call_tool("goldfish_status", {}))
+    except UnexpectedToolError as e:
+        assert "internal detail" not in str(e)
+    else:
+        raise AssertionError("expected the crash to surface as UnexpectedToolError")
