@@ -1,207 +1,268 @@
-# 🐠 Goldfish
+# goldfish
 
-## Start here (non-technical)
+[![CI](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml/badge.svg)](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml)
 
-**Easiest:** open Claude Code and paste this:
+goldfish is a local MCP server that gives AI coding agents one place to look things up: cited
+search over your past Claude Code and Codex sessions, recent session summaries (if you use
+claude-mem), and a small set of notes the agent keeps about you and your projects. It works with
+Claude Code, Codex and the Claude desktop app.
 
-> Install goldfish for me from https://github.com/lucasjamesss/goldfish. Run its install.sh, then confirm it worked by running goldfish_status.
+Everything stays on your machine. At runtime goldfish makes no network calls.
 
-**Or by hand (Mac, with the Claude app opened once):** open Terminal (Cmd+Space, type "Terminal"), paste the install command from [Install](#install), press Enter, then quit Claude (Cmd+Q) and reopen it.
+## Why
 
-**Check it worked:** in a new chat, ask "Run goldfish_status." Each tier should report healthy or tell you what is missing.
+Agents forget everything between sessions. The usual fixes each cover one part of the problem:
+a transcript recorder, a session-summary plugin, a folder of notes. goldfish puts the three
+behind one server, so the agent has one place to ask and you have one thing to install.
 
-**Where your data lives:** on your computer only. Curated notes are plain markdown files in `~/.goldfish/memory`. Nothing is uploaded by goldfish. Whatever you ask Claude to save goes into those files, so don't ask it to save passwords or card numbers.
-
-**Platforms:** macOS is supported. Linux works for Claude Code. Windows is not supported yet.
-
-**Remove it:** `bash ~/.local/share/goldfish/uninstall.sh`. This unregisters goldfish and removes the install. Your notes and history are never deleted.
-
----
-
-Unified memory for AI coding agents. One MCP server, three tiers, no more
-guessing which tool remembers what:
+## How it works
 
 ```
-                    ┌──────────────────────┐
-   your agent  ───► │   goldfish (MCP)     │
-                    └──────────┬───────────┘
-                               │
-        ┌──────────────────────┼──────────────────────────┐
-        ▼                      ▼                           ▼
-┌───────────────┐     ┌────────────────────┐     ┌──────────────────┐
-│  brain         │     │  claude-mem         │     │  memory_notes      │
-│  full history  │     │  session context    │     │  curated facts     │
-│  cited search  │     │  auto-compressed    │     │  hand-written      │
-│  (vendored)    │     │  (vendored)         │     │  (new)             │
-└───────────────┘     └────────────────────┘     └──────────────────┘
+  Claude Code      Codex      Claude desktop app
+          \          |          /
+           \         |         /     MCP over stdio
+            v        v        v
+              goldfish serve
+            /        |        \
+           v         v         v
+     brain-mcp   claude-mem    notes
+     ~/.brain    SQLite DB     ~/.goldfish/memory
+                 (read-only)
 ```
 
-Three different jobs, three different tools, one thing you actually call:
+| Tier | Where the data lives | Tools |
+|---|---|---|
+| Transcript history | [brain-mcp](https://github.com/mordechaipotash/brain-mcp), vendored in `packages/brain`. It copies session files byte for byte into an append-only store under `~/.brain` and indexes them in DuckDB for full-text (BM25) search. | `goldfish_search`, `goldfish_reflect` |
+| Session summaries | The SQLite database of [claude-mem](https://github.com/thedotmack/claude-mem), if you run it. goldfish opens it read-only and does not install or run claude-mem. | `goldfish_context` |
+| Notes | Markdown files with frontmatter in `~/.goldfish/memory`, written by goldfish. | `goldfish_remember`, `goldfish_recall`, `goldfish_save_chat`, `goldfish_persona` |
 
-| Tier | Tool | What it answers | Backing store |
-|---|---|---|---|
-| Transcript history | `goldfish_search` | "did we ever discuss X" — cited, never hallucinated | [brain-mcp](https://github.com/mordechaipotash/brain-mcp)'s DuckDB + append-only JSONL lake |
-| Session context | `goldfish_context` | "what was I just doing" — recent auto-generated summaries | [claude-mem](https://github.com/thedotmack/claude-mem)'s SQLite store (read-only) |
-| Curated notes | `goldfish_remember` / `goldfish_recall` | "what do we know about this user/project" — small, hand-picked, durable | plain frontmatter markdown, this repo |
-| Chat summaries | `goldfish_save_chat` | "what did we talk about last week" in chat apps that keep no transcripts on disk | same markdown store, `type: chat` |
-| Everything | `goldfish_status` | is each tier actually installed and healthy | aggregates all three |
+**Capture.** brain-mcp adds Stop and SessionEnd hooks to `~/.claude/settings.json` that copy each
+Claude Code turn into a spool. On macOS a LaunchAgent runs `brain-mcp record` every 60 seconds:
+it indexes the spooled turns and scans `~/.codex/sessions` for Codex sessions. New turns become
+searchable after the next run.
 
-Goldfish doesn't replace brain-mcp or claude-mem — it vendors them as-is and
-gives you one server to point an agent at instead of three. See
-[ATTRIBUTION.md](ATTRIBUTION.md) for full upstream credit and licenses.
+**Notes.** Each note is one file, `<name>.md`. After every write goldfish regenerates two files:
+`MEMORY.md`, a one-line index of the durable notes (types `user`, `feedback`, `project`,
+`reference`), and `PERSONA.md`, the five newest `insight` notes in full. Chat summaries (type
+`chat`) stay out of the index but are searchable.
 
-## Noticing patterns (optional, and deliberately hands-off)
+## Tools
 
-Goldfish can also help notice your own recurring patterns over time —
-frustrations, habits, stated drives, things you keep saying you should do
-more or less of. The goal is that file is worth reading yourself: given
-enough real sessions, it should eventually surface something about your own
-patterns you hadn't consciously put together before. An agent using goldfish
-can also draw on it, when it's genuinely relevant, to let that shape how it
-talks to you — but you reading it directly is just as much the point as any
-AI doing so. This isn't a hidden feature; here's exactly how it works and
-where the line is:
+| Tool | What it does |
+|---|---|
+| `goldfish_search(query, agent?, limit?)` | Full-text search over recorded transcripts. Every hit carries a citation (file, line span, sha256) that can be checked against the source; no match returns an explicit abstention. Notes that contain every query word come back under `notes`. |
+| `goldfish_context(limit?)` | Newest session summaries from claude-mem's database, if it exists. |
+| `goldfish_remember(name, description, type, content)` | Write or replace a note. `type` is one of `user`, `feedback`, `project`, `reference`, `insight`, `chat`. The name must be a plain file name: no slashes, no leading dot. |
+| `goldfish_recall(name?, query?, type?)` | Read one note, search notes by text, or list them, optionally by type. |
+| `goldfish_save_chat(title, summary)` | Save a conversation summary as a `chat` note. Meant for chat apps that keep no transcripts on disk. |
+| `goldfish_reflect(focus?, limit_per_query?)` | Cited excerpts of the user's own messages for 16 fixed phrases such as "I keep" or "tired of", or for one `focus` phrase. It returns evidence and draws no conclusions. |
+| `goldfish_persona()` | The contents of `PERSONA.md`. |
+| `goldfish_status()` | Health of each tier: brain-mcp's freshness per capture lane, whether a claude-mem database exists, and note counts. |
 
-- `goldfish_reflect` pulls raw, cited excerpts of things **you've** said
-  (`role="user"` only — never the agent's own words) across your full
-  history. It runs a small default battery of angles (frustration, habit,
-  drive, goal language), or one specific `focus` you give it.
-- It never concludes anything itself — no keyword-matched "you seem
-  stressed" heuristics. Turning evidence into an actual observation is left
-  to whichever LLM is using the tool, because that's the only part of this
-  that requires real judgment.
-- If a pattern holds up across real evidence, the agent can write it with
-  `goldfish_remember(type="insight", ...)` — a note type distinct from plain
-  `user` facts specifically because insights are interpretive and should be
-  revisited over time, not treated as settled truth.
-- Every `insight` note also gets folded into **`PERSONA.md`**, one evolving,
-  plain-English document that accumulates everything noticed this way.
-  `goldfish_persona` reads it back in one call for an agent — but it's just a
-  markdown file at `~/.goldfish/memory/PERSONA.md`, so open it yourself
-  whenever you want (`uv run goldfish persona` prints it straight to your
-  terminal). That's exactly why it's held to a higher bar than a plain fact:
-  tentative, cited, and meant to be pruned as it ages, never treated as a
-  verdict — it has to be worth *you* reading, not just an agent.
-- Whether and when to draw on any of this — `goldfish_reflect`,
-  `goldfish_persona`, or an `insight` note — is left entirely to the calling
-  agent's judgment. The server's own instructions say so explicitly: rare,
-  well-placed, tied to real evidence, never a running commentary on who you
-  are. Nothing here is forced into every response.
-- Everything stays local. `PERSONA.md` and every `insight` note live in the
-  same `memory_notes` store as everything else (`~/.goldfish/memory` by
-  default) — never inside this repo, never committed, never sent anywhere.
-  `goldfish_reflect` only ever runs when an agent decides to call it; there's
-  no background job scanning your history for this.
+The server's MCP instructions tell the agent how to use these. For example, it should save
+corrections from the user as `feedback` notes, and in chat apps call `goldfish_recall` at the
+start of a conversation and `goldfish_save_chat` before it ends.
 
-Don't want this at all? Just don't use `goldfish_reflect`, `goldfish_persona`,
-or `type="insight"` — everything else works exactly the same without it.
+## Requirements
+
+- macOS. Linux works with one extra step (see [Limits](#limits)). Windows is not supported.
+- git and [uv](https://docs.astral.sh/uv/). The installer installs uv if it is missing, and uv
+  fetches Python 3.11 or newer if your system does not have it.
 
 ## Install
 
-Paste this repo's link to Claude Code and say "use this" — it'll run the
-installer itself. Or run it yourself:
+### One command (macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lucasjamesss/goldfish/f897e40512b9cd6fd025ea0001bd7aa5837ed8b9/install.sh | GOLDFISH_REF=f897e40512b9cd6fd025ea0001bd7aa5837ed8b9 bash
+curl -fsSL https://raw.githubusercontent.com/lucasjamesss/goldfish/764686f07862d323ff46a9dd7b0485fdccbb3840/install.sh | GOLDFISH_REF=764686f07862d323ff46a9dd7b0485fdccbb3840 bash
 ```
 
-That command is pinned to one exact, reviewed version of goldfish (the long code in it), so later edits to this repo can't change what you install. It clones goldfish, syncs its Python env, and registers it with
-every Claude client it finds — restart Claude afterward and the tools are live.
-Re-running it is safe (idempotent).
+The command is pinned to one commit, so later pushes to this repository cannot change what it
+installs. The installer:
 
-- **Claude Code:** turns on brain-mcp's transcript-capture hooks and runs
-  `claude mcp add`. Full cited history search works.
-- **Claude desktop app (any plan, free included):** merges goldfish into
-  `claude_desktop_config.json` (old file backed up as `.json.bak`). The chat
-  app keeps no transcripts on disk, so memory there is what Claude saves:
-  facts via `goldfish_remember`, conversation summaries via
-  `goldfish_save_chat`, both found again by `goldfish_search`. The installer
-  prints a line to paste into Settings > Profile so Claude does this every chat.
+1. fetches goldfish into `~/.local/share/goldfish` (set `GOLDFISH_HOME` to change this) and runs
+   `uv sync`;
+2. if the `claude` CLI is on your PATH, runs `brain-mcp install cc` (the Claude Code hooks and the
+   60-second recorder job) and registers goldfish with `claude mcp add -s user`;
+3. if the Claude desktop app is installed, adds goldfish to its `claude_desktop_config.json` and
+   keeps the previous file as `claude_desktop_config.json.bak`.
 
-### Handing it to a friend who doesn't code
+Then quit Claude completely (Cmd+Q), open it again and ask it to run `goldfish_status`. Running
+the installer again is safe.
 
-They need a Mac with the Claude app installed and opened once. Have them open
-Terminal (Cmd+Space, type "Terminal"), paste the command above, press Enter,
-then quit Claude (Cmd+Q) and reopen it. That's it.
+You can also ask Claude Code to do it: "Install goldfish with the install command from
+https://github.com/lucasjamesss/goldfish#install, then run goldfish_status."
 
-Prefer to wire it up by hand instead? See [manual setup](#manual-setup) below.
-
-claude-mem's own hooks/worker aren't installed by the script — that's a
-separate project with its own setup. `goldfish_context` just reads its
-database read-only if you've already installed it yourself; see
-`packages/claude-mem/README.md`.
-
-## Manual setup
+### Claude Code, by hand
 
 ```bash
 git clone https://github.com/lucasjamesss/goldfish.git
 cd goldfish
-git checkout f897e40512b9cd6fd025ea0001bd7aa5837ed8b9
 uv sync
-uv run --directory packages/brain brain-mcp install cc   # optional: transcript capture hooks
-claude mcp add goldfish -s user -- uv run --directory "$(pwd)" goldfish serve
+uv run --directory packages/brain brain-mcp install cc    # optional: transcript capture
+claude mcp add goldfish -s user -- "$(command -v uv)" run --directory "$(pwd)" goldfish serve
 ```
 
-Or hand-edit your MCP config (e.g. `~/.claude.json` or a project `.mcp.json`):
+### Codex
+
+The installer does not register goldfish with Codex yet. Add it yourself:
+
+```bash
+codex mcp add goldfish -- "$(command -v uv)" run --directory ~/.local/share/goldfish goldfish serve
+```
+
+or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.goldfish]
+command = "/absolute/path/to/uv"
+args = ["run", "--directory", "/absolute/path/to/goldfish", "goldfish", "serve"]
+```
+
+The recorder job also scans Codex sessions, so `goldfish_search` covers them once the job is
+installed. `uv run --directory packages/brain brain-mcp install codex` installs the job without
+the Claude Code hooks.
+
+### Other MCP clients
+
+Any client that can start a stdio server can run goldfish. Use the absolute path to uv, because
+desktop apps do not see your shell's PATH:
 
 ```json
 {
   "mcpServers": {
     "goldfish": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/goldfish", "goldfish", "serve"]
+      "command": "/absolute/path/to/uv",
+      "args": ["run", "--directory", "/absolute/path/to/goldfish", "goldfish", "serve"]
     }
   }
 }
 ```
 
-## CLI
+## Command line
+
+Run these from the goldfish folder (`~/.local/share/goldfish` for the default install):
 
 ```bash
-uv run goldfish status                                    # health across all 3 tiers
-uv run goldfish remember my-note "one-liner" --type project --content "..."
-uv run goldfish recall --query "my-note"
-uv run goldfish reflect --focus "decisions I keep reversing"   # raw cited evidence, no synthesis
-uv run goldfish persona                                        # print the accumulated PERSONA.md
+uv run goldfish status
+uv run goldfish remember project-setup "How the dev env is set up" --type project --content "Use uv. Run tests with uv run pytest."
+uv run goldfish recall project-setup
+uv run goldfish recall --query "dev env"
+uv run goldfish reflect --focus "decisions I keep reversing"
+uv run goldfish persona
 ```
 
-## Repo layout
+## Configuration
+
+| Variable | Default | Used for |
+|---|---|---|
+| `GOLDFISH_MEMORY_HOME` | `~/.goldfish/memory` | Notes folder |
+| `CLAUDE_MEM_DB` | `~/.claude-mem/claude-mem.db` | claude-mem database read by `goldfish_context` |
+| `BRAIN_HOME` | `~/.brain` | brain-mcp's transcript store and index |
+| `GOLDFISH_HOME` | `~/.local/share/goldfish` | Install folder (installer and uninstaller) |
+| `GOLDFISH_REF` | `master` | Branch, tag or commit the installer fetches |
+
+## Noticing patterns (optional)
+
+goldfish can help an agent notice your own recurring patterns: frustrations, habits, things you
+keep saying you should do. This is how it works:
+
+- `goldfish_reflect` returns cited excerpts of your own messages. It does not interpret them.
+- If a pattern holds up across several citations, the agent may save it with
+  `goldfish_remember(type="insight", ...)`, worded as a tentative observation tied to the
+  evidence. Insights are kept apart from `user` facts because they are interpretations and should
+  be revisited.
+- `PERSONA.md` holds the five newest insights. Read it yourself (`uv run goldfish persona`) or let
+  an agent read it with `goldfish_persona`.
+- The server instructions tell agents to use this rarely and never as running commentary on you.
+  Nothing runs in the background: `goldfish_reflect` only runs when an agent calls it.
+
+If you don't want this, don't use `goldfish_reflect`, `goldfish_persona` or `type="insight"`.
+Nothing else depends on them.
+
+## Privacy
+
+- All data stays on your machine: transcripts in `~/.brain`, notes in `~/.goldfish/memory`.
+- brain-mcp keeps an exact copy of every recorded session, including anything sensitive that was
+  pasted into one. `uv run --directory packages/brain brain-mcp scan-secrets` lists the
+  credentials it finds without printing them, and `brain-mcp redact` replaces a line range with
+  a tombstone.
+- Notes are plain text files. Don't ask an agent to save passwords or card numbers.
+
+## Limits
+
+- Linux: brain-mcp does not install its recorder job. Until something runs `brain-mcp record`
+  regularly (a systemd user timer or a cron job), captured turns are not indexed and
+  `goldfish_search` finds nothing. The installer's desktop app step is macOS only.
+- Windows is not supported.
+- Transcript search is keyword search (BM25). There is no semantic or embedding search.
+- `goldfish_context` needs claude-mem, which goldfish does not install. Without it the tool says
+  it is unavailable.
+- Chat apps such as the Claude desktop app write no transcripts to disk. There, goldfish only
+  knows what the model saves with `goldfish_remember` and `goldfish_save_chat`.
+- Note search reads every note file on each query. That is fine for hundreds of notes, not for
+  very large stores.
+- While the recorder rebuilds its index, reads wait for it, for up to 90 seconds.
+- The installer does not set up Codex (see [Codex](#codex)).
+
+## Uninstall
+
+```bash
+bash ~/.local/share/goldfish/uninstall.sh              # unregister and delete the install folder
+bash ~/.local/share/goldfish/uninstall.sh --keep-code  # unregister only
+```
+
+This removes the Claude Code registration, the desktop app entry, and brain-mcp's hooks and
+recorder job. Your notes (`~/.goldfish/memory`) and transcript store (`~/.brain`) are kept;
+delete them yourself if you want them gone.
+
+## Development
+
+```bash
+git clone https://github.com/lucasjamesss/goldfish.git
+cd goldfish
+uv sync
+uv run ruff check .
+uv run pytest                       # goldfish
+uv run pytest packages/brain/tests  # vendored brain-mcp
+```
+
+The tests use temporary folders and never touch your real notes or transcripts. CI runs the same
+commands on macOS and Linux.
+
+## Repository layout
 
 ```
-goldfish/
-├── goldfish/          # the unifying MCP server + CLI (new)
-├── memory_notes/       # curated-note store: frontmatter .md + index (new)
-├── packages/
-│   ├── brain/          # vendored from mordechaipotash/brain-mcp (MIT)
-│   └── claude-mem/      # vendored from thedotmack/claude-mem (Apache-2.0)
-├── ATTRIBUTION.md
-└── LICENSE              # MIT, covers goldfish/ + memory_notes/ only
+goldfish/              MCP server, CLI, claude-mem bridge, desktop config helper
+memory_notes/          notes store: markdown files plus generated MEMORY.md and PERSONA.md
+tests/                 goldfish's tests
+packages/brain/        brain-mcp, vendored (MIT)
+packages/claude-mem/   claude-mem, vendored (Apache-2.0); goldfish only reads its database
+install.sh             installer
+uninstall.sh           uninstaller
 ```
 
 ## Roadmap
 
-Rough priority order, none of this started yet unless marked:
+Not started unless ticked:
 
-- [x] One-command install (`install.sh` — clone, sync, hooks, `claude mcp add`)
-- [ ] `install.sh` also registers goldfish for Codex (`~/.codex/config.toml`), not just Claude Code
-- [x] `uninstall.sh` — clean removal (hooks, scheduler, Claude Code + desktop registration); notes and history are kept
-- [ ] `goldfish uninstall` as a CLI subcommand, so it works without the script
-- [ ] Package goldfish as an installable Claude Code plugin (marketplace `.mcp.json` + `hooks.json`) instead of raw MCP config editing
-- [ ] Optional claude-mem auto-install path in `install.sh`, for people who want `goldfish_context` populated out of the box
-- [ ] `goldfish_remember` commits `memory_notes/` to a local git repo automatically, so curated notes get real version history
-- [ ] Semantic (embedding) search over curated notes and recent context, not just brain's BM25 over raw transcript
-- [ ] Surface brain's other capture lanes (Cursor, ChatGPT, Pi) through `goldfish_status` more prominently — the data's already there, just under-exposed
-- [ ] A small local dashboard to browse all three tiers side by side, for people who don't want to think in tool calls
-- [x] `goldfish_reflect` + `type="insight"` — cited evidence of the user's own recurring language, synthesized only by the calling agent, surfaced rarely and only in-context
-- [ ] Let `goldfish_reflect` run on an opt-in schedule instead of only when an agent calls it (still local-only, still no auto-surfacing)
-- [ ] Auto-expire or flag stale `insight` notes so pattern-observations don't calcify into permanent "truth"
+- [x] One-command install and uninstall
+- [x] `goldfish_reflect` and `insight` notes
+- [ ] Register goldfish with Codex from `install.sh`
+- [ ] `goldfish uninstall` as a CLI subcommand
+- [ ] Ship goldfish as a Claude Code plugin (`.mcp.json` and `hooks.json`) instead of editing MCP config
+- [ ] Optional claude-mem install in `install.sh`, so `goldfish_context` has data out of the box
+- [ ] Keep `~/.goldfish/memory` in a local git repository so notes get version history
+- [ ] Semantic search over notes and recent context
+- [ ] Show brain-mcp's other capture lanes (Cursor, ChatGPT, Pi) in `goldfish_status`
+- [ ] A small local dashboard to browse all three tiers
+- [ ] Run `goldfish_reflect` on an opt-in schedule
+- [ ] Flag or expire stale `insight` notes
 
-Have an idea or a use case this doesn't cover? Open an issue.
+Ideas and bug reports are welcome as issues.
 
-## Why
+## Credits and license
 
-Most setups end up with two or three memory tools installed for different
-reasons (a transcript recorder, a session-compression plugin, some markdown
-notes) and no single place to ask "what do we know." Goldfish is that single
-place — a thin, honest layer on top of tools that already do the hard parts
-well.
+goldfish's own code is MIT licensed, see [LICENSE](LICENSE). brain-mcp (MIT, by Mordechai Potash)
+and claude-mem (Apache-2.0, by Alex Newman) are vendored under `packages/` with their own
+licenses. [ATTRIBUTION.md](ATTRIBUTION.md) lists the upstream versions and local changes.
