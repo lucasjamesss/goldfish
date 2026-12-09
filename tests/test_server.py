@@ -59,7 +59,7 @@ def test_context_without_claude_mem(server):
     assert server.goldfish_context()["available"] is False
 
 
-def test_context_reads_claude_mem_summaries(server, tmp_path, monkeypatch):
+def test_context_appends_claude_mem_archive(server, tmp_path, monkeypatch):
     db = tmp_path / "claude-mem.db"
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE session_summaries (id INTEGER PRIMARY KEY, request TEXT, created_at TEXT)")
@@ -69,15 +69,17 @@ def test_context_reads_claude_mem_summaries(server, tmp_path, monkeypatch):
     con.close()
     monkeypatch.setenv("CLAUDE_MEM_DB", str(db))
     out = server.goldfish_context(limit=1)
-    assert out["available"] is True
-    assert [s["request"] for s in out["summaries"]] == ["newer"]
+    # No transcript recorder in the test environment: context reports why, and the
+    # claude-mem archive is still appended and labelled.
+    assert out["available"] is False and "reason" in out
+    assert [s["request"] for s in out["claude_mem_archive"]["summaries"]] == ["newer"]
 
 
 def test_status(server):
     server.goldfish_remember("a", "d", "project", "b")
     status = server.goldfish_status()
     assert status["brain"]["ok"] is False
-    assert status["claude_mem"]["ok"] is False
+    assert status["claude_mem"]["archive_present"] is False
     assert status["memory_notes"]["count"] == 1
     assert status["persona"]["insight_count"] == 0
 
@@ -116,3 +118,24 @@ def test_other_crashes_stay_generic(server, monkeypatch):
         assert "internal detail" not in str(e)
     else:
         raise AssertionError("expected the crash to surface as UnexpectedToolError")
+
+
+def test_bad_supersedes_name_is_refused_before_anything_is_written(server, tmp_path):
+    args = {"name": "plan-v2", "description": "d", "type": "project", "content": "c",
+            "supersedes": ["../outside"]}
+    try:
+        asyncio.run(server.mcp.call_tool("goldfish_remember", args))
+    except ToolError as e:
+        assert not isinstance(e, UnexpectedToolError)
+        assert "invalid note name" in str(e)
+    else:
+        raise AssertionError("expected the call to be refused")
+    assert not (server._store.root / "plan-v2.md").exists()
+
+
+def test_supersede_hides_old_note_from_index(server):
+    server.goldfish_remember("plan-v1", "old plan", "project", "a")
+    out = server.goldfish_remember("plan-v2", "new plan", "project", "b", supersedes=["plan-v1", "missing"])
+    assert out["superseded"] == ["plan-v1"] and out["not_found"] == ["missing"]
+    old = server.goldfish_recall(name="plan-v1")
+    assert old["superseded_by"] == "plan-v2"

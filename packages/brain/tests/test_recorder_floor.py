@@ -204,3 +204,53 @@ class TestDerivedRefresh:
         r = derived.refresh(rebuild_fts=False)
         assert r["new_messages"] == 1
         assert r["total"] == first["total"] + 1
+
+
+class TestFtsDebounce:
+    def test_rebuild_is_debounced_and_tail_stays_searchable(self, home, monkeypatch):
+        from brain_mcp.recorder import derived
+
+        monkeypatch.setenv("BRAIN_FTS_MIN_INTERVAL", "600")
+        _scan()
+        assert derived.refresh()["fts_rebuilt"] is True, "first build happens at once"
+        with open(home["origin"], "ab") as f:
+            f.write(b'{"type":"user","message":{"role":"user","content":"zebracorn tailprobe"},'
+                    b'"timestamp":"2026-12-01T10:00:00Z"}\n')
+        _scan()
+        r = derived.refresh()
+        assert r["new_messages"] == 1 and r["fts_rebuilt"] is False, "inside the interval: no rebuild"
+        hits = derived.search_fts("zebracorn tailprobe")
+        assert len(hits) == 1 and "zebracorn" in hits[0]["text"], "unindexed tail still found"
+        assert derived.search_fts("zebracorn nosuchterm") == [], "every term must match"
+
+        monkeypatch.setenv("BRAIN_FTS_MIN_INTERVAL", "0")
+        assert derived.refresh()["fts_rebuilt"] is True, "interval elapsed + pending rows: rebuild"
+        assert derived.refresh()["fts_rebuilt"] is False, "nothing pending: no rebuild"
+        hits = derived.search_fts("zebracorn")
+        assert len(hits) == 1, "indexed now, and not duplicated by the tail scan"
+
+
+class TestSubagentTranscripts:
+    def test_subagent_file_is_ingested_and_searchable(self, home):
+        from brain_mcp.recorder import derived, api
+
+        parent = home["origin"].parent / SESSION / "subagents"
+        parent.mkdir(parents=True)
+        sub = parent / "agent-a1b2c3d4e5f6.jsonl"
+        sub.write_bytes(
+            b'{"isSidechain":true,"agentId":"a1b2c3d4e5f6","type":"user","message":{"role":"user",'
+            b'"content":"research the quokkafern supply chain"},"timestamp":"2026-12-01T10:00:00Z"}\n')
+        wf = parent / "workflows" / "wf_9f8e7d6c-1a2"
+        wf.mkdir(parents=True)
+        (wf / "agent-0011aabb.jsonl").write_bytes(sub.read_bytes())
+        census = _scan()["cc_transcript"]
+        assert census.get("first") == 3 and "skipped_no_session_id" not in census
+        assert (home["home"] / "lake" / "cc_transcript" /
+                f"{SESSION}_wf_9f8e7d6c-1a2_agent-0011aabb.jsonl").exists()
+        lake = home["home"] / "lake" / "cc_transcript" / f"{SESSION}_agent-a1b2c3d4e5f6.jsonl"
+        assert lake.read_bytes() == sub.read_bytes()
+        derived.refresh()
+        hits = api.search("quokkafern")["hits"]
+        assert len(hits) == 2
+        c = hits[0]["citation"]
+        assert c["agent"] == "claude-code-subagent" and c["sha256"], "citation resolves to the lake"

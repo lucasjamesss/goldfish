@@ -54,7 +54,7 @@ class Note:
             f"  type: {self.type}\n"
             f"  updated: {self.updated}\n"
             + (f"  superseded_by: {self.superseded_by}\n" if self.superseded_by else "")
-            + f"---\n\n"
+            + "---\n\n"
         )
         return frontmatter + self.body.strip() + "\n"
 
@@ -189,6 +189,7 @@ class MemoryStore:
         """Mark note `old` as replaced by `new`. Edits one frontmatter line in place
         (the rest of the file is untouched) and drops `old` from MEMORY.md."""
         path = self._slug_path(old)
+        check_name(new)
         if old == new or not path.exists():
             return False
         m = _FRONTMATTER_RE.match(path.read_text())

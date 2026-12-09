@@ -3,8 +3,8 @@
 [![CI](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml/badge.svg)](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml)
 
 goldfish is a local MCP server that gives AI coding agents one place to look things up: cited
-search over your past Claude Code and Codex sessions, recent session summaries (if you use
-claude-mem), and a small set of notes the agent keeps about you and your projects. It works with
+search over your past Claude Code and Codex sessions, a digest of your newest sessions, and a
+small set of notes the agent keeps about you and your projects. It works with
 Claude Code, Codex and the Claude desktop app.
 
 Everything stays on your machine. At runtime goldfish makes no network calls.
@@ -26,14 +26,15 @@ behind one server, so the agent has one place to ask and you have one thing to i
             /        |        \
            v         v         v
      brain-mcp   claude-mem    notes
-     ~/.brain    SQLite DB     ~/.goldfish/memory
-                 (read-only)
+     ~/.brain    archive       ~/.goldfish/memory
+                 (optional,
+                  read-only)
 ```
 
 | Tier | Where the data lives | Tools |
 |---|---|---|
 | Transcript history | [brain-mcp](https://github.com/mordechaipotash/brain-mcp), vendored in `packages/brain`. It copies session files byte for byte into an append-only store under `~/.brain` and indexes them in DuckDB for full-text (BM25) search. | `goldfish_search`, `goldfish_reflect` |
-| Session summaries | The SQLite database of [claude-mem](https://github.com/thedotmack/claude-mem), if you run it. goldfish opens it read-only and does not install or run claude-mem. | `goldfish_context` |
+| Recent sessions | brain-mcp's message table: the newest sessions, each with its opening ask and latest reply, so it is never staler than the last recorder run. An old [claude-mem](https://github.com/thedotmack/claude-mem) SQLite database, if present, is opened read-only and appended as a labelled archive. | `goldfish_context` |
 | Notes | Markdown files with frontmatter in `~/.goldfish/memory`, written by goldfish. | `goldfish_remember`, `goldfish_recall`, `goldfish_save_chat`, `goldfish_persona` |
 
 **Capture.** brain-mcp adds Stop and SessionEnd hooks to `~/.claude/settings.json` that copy each
@@ -50,14 +51,14 @@ searchable after the next run.
 
 | Tool | What it does |
 |---|---|
-| `goldfish_search(query, agent?, limit?)` | Full-text search over recorded transcripts. Every hit carries a citation (file, line span, sha256) that can be checked against the source; no match returns an explicit abstention. Notes that contain every query word come back under `notes`. |
-| `goldfish_context(limit?)` | Newest session summaries from claude-mem's database, if it exists. |
-| `goldfish_remember(name, description, type, content)` | Write or replace a note. `type` is one of `user`, `feedback`, `project`, `reference`, `insight`, `chat`. The name must be a plain file name: no slashes, no leading dot. |
+| `goldfish_search(query, agent?, limit?)` | Full-text search over recorded transcripts. Every hit carries a citation (file, line span, sha256) that can be checked against the source; no match returns an explicit abstention. Hits are over-fetched and re-ranked so recent sessions win near-ties (21-day half-life). Up to five matching notes come back under `notes`, best match first, superseded notes last. |
+| `goldfish_context(limit?)` | Newest Claude Code and Codex sessions from the recorder, each with its opening ask and latest reply. Old claude-mem summaries, if that database exists, are appended as an archive. |
+| `goldfish_remember(name, description, type, content, supersedes?)` | Write or replace a note. `type` is one of `user`, `feedback`, `project`, `reference`, `insight`, `chat`. The name must be a plain file name: no slashes, no leading dot. `supersedes` lists older notes this one replaces: they stay on disk and searchable but leave `MEMORY.md`, and reading one points to its replacement. |
 | `goldfish_recall(name?, query?, type?)` | Read one note, search notes by text, or list them, optionally by type. |
 | `goldfish_save_chat(title, summary)` | Save a conversation summary as a `chat` note. Meant for chat apps that keep no transcripts on disk. |
 | `goldfish_reflect(focus?, limit_per_query?)` | Cited excerpts of the user's own messages for 16 fixed phrases such as "I keep" or "tired of", or for one `focus` phrase. It returns evidence and draws no conclusions. |
 | `goldfish_persona()` | The contents of `PERSONA.md`. |
-| `goldfish_status()` | Health of each tier: brain-mcp's freshness per capture lane, whether a claude-mem database exists, and note counts. |
+| `goldfish_status()` | Health of each tier: brain-mcp's freshness per capture lane, whether a claude-mem archive exists, and note counts (including superseded notes). |
 
 The server's MCP instructions tell the agent how to use these. For example, it should save
 corrections from the user as `feedback` notes, and in chat apps call `goldfish_recall` at the
@@ -157,7 +158,7 @@ uv run goldfish persona
 | Variable | Default | Used for |
 |---|---|---|
 | `GOLDFISH_MEMORY_HOME` | `~/.goldfish/memory` | Notes folder |
-| `CLAUDE_MEM_DB` | `~/.claude-mem/claude-mem.db` | claude-mem database read by `goldfish_context` |
+| `CLAUDE_MEM_DB` | `~/.claude-mem/claude-mem.db` | old claude-mem database, appended by `goldfish_context` as an archive if present |
 | `BRAIN_HOME` | `~/.brain` | brain-mcp's transcript store and index |
 | `GOLDFISH_HOME` | `~/.local/share/goldfish` | Install folder (installer and uninstaller) |
 | `GOLDFISH_REF` | `master` | Branch, tag or commit the installer fetches |
@@ -196,8 +197,8 @@ Nothing else depends on them.
   `goldfish_search` finds nothing. The installer's desktop app step is macOS only.
 - Windows is not supported.
 - Transcript search is keyword search (BM25). There is no semantic or embedding search.
-- `goldfish_context` needs claude-mem, which goldfish does not install. Without it the tool says
-  it is unavailable.
+- `goldfish_context` reads the recorder, so a session shows up there only after the next
+  `brain-mcp record` run (every 60 seconds on macOS).
 - Chat apps such as the Claude desktop app write no transcripts to disk. There, goldfish only
   knows what the model saves with `goldfish_remember` and `goldfish_save_chat`.
 - Note search reads every note file on each query. That is fine for hundreds of notes, not for
@@ -251,7 +252,6 @@ Not started unless ticked:
 - [ ] Register goldfish with Codex from `install.sh`
 - [ ] `goldfish uninstall` as a CLI subcommand
 - [ ] Ship goldfish as a Claude Code plugin (`.mcp.json` and `hooks.json`) instead of editing MCP config
-- [ ] Optional claude-mem install in `install.sh`, so `goldfish_context` has data out of the box
 - [ ] Keep `~/.goldfish/memory` in a local git repository so notes get version history
 - [ ] Semantic search over notes and recent context
 - [ ] Show brain-mcp's other capture lanes (Cursor, ChatGPT, Pi) in `goldfish_status`

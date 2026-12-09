@@ -1,7 +1,7 @@
 """Goldfish MCP server — one set of tools over three memory tiers:
 
   goldfish_search    -> brain (full transcript history, cited file+line+sha256)
-  goldfish_context   -> claude-mem (recent session-compression summaries)
+  goldfish_context   -> brain (newest sessions: opening ask + latest reply)
   goldfish_remember  -> memory_notes (write a curated, durable note)
   goldfish_recall    -> memory_notes (read/search curated notes)
   goldfish_save_chat -> memory_notes (conversation summary, for chat apps
@@ -30,6 +30,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from . import config
 from . import context_bridge
 from memory_notes import MemoryStore, Note
+from memory_notes.store import check_name
 
 
 class _MCPServer(MCPServer):
@@ -55,7 +56,7 @@ mcp = _MCPServer(
     instructions=(
         "One MCP server over three memory tiers for AI coding agents: "
         "goldfish_search (brain-mcp: full cited transcript history), "
-        "goldfish_context (claude-mem: recent session-compression summaries), "
+        "goldfish_context (brain-mcp: newest sessions, opening ask + latest reply), "
         "goldfish_remember/goldfish_recall (memory_notes: curated durable facts). "
         "\n\n"
         "Persona evaluation — entirely at your own discretion, never required: "
@@ -201,19 +202,26 @@ def _neg_date(d: str) -> int:
         return 0
 
 
-@mcp.tool(title="Recent session-compression summaries", annotations={"readOnlyHint": True})
+@mcp.tool(title="Recent sessions: what we have been doing", annotations={"readOnlyHint": True})
 def goldfish_context(limit: int = 5) -> dict[str, Any]:
-    """Recent session-compression summaries from claude-mem, if installed."""
+    """Newest Claude Code / Codex sessions from the transcript recorder, each with its
+    opening ask and latest reply. Old claude-mem summaries, if that archive still
+    exists, are appended and labelled as archive."""
+    out: dict[str, Any] = {}
+    try:
+        out["sessions"] = _brain_api().session_digests(limit=limit)["sessions"]
+        out["available"] = True
+    except Exception as e:  # noqa: BLE001 - surface backend failure, keep the archive path
+        out["available"] = False
+        out["reason"] = f"transcript recorder unavailable: {e}"
     db = config.claude_mem_db()
-    if not context_bridge.is_available(db):
-        return {"available": False, "reason": f"no claude-mem database at {db}"}
-    fresh = context_bridge.freshness(db)
-    out: dict[str, Any] = {"available": True, "fresh": fresh["ok"], "newest_summary": fresh.get("newest_summary"),
-                           "age_days": fresh.get("age_days")}
-    if not fresh["ok"]:
-        # Stale summaries read as "what we did recently" and mislead. Say so before the data.
-        out["warning"] = fresh.get("reason")
-    out["summaries"] = context_bridge.recent_session_summaries(db, limit=limit)
+    if context_bridge.is_available(db):
+        fresh = context_bridge.freshness(db)
+        out["claude_mem_archive"] = {
+            "note": "goldfish reads recent context from the transcript recorder; these claude-mem summaries are an archive, not recent context",
+            "newest_summary": fresh.get("newest_summary"),
+            "summaries": context_bridge.recent_session_summaries(db, limit=min(limit, 3)),
+        }
     return out
 
 
@@ -223,8 +231,8 @@ def goldfish_remember(name: str, description: str, type: str, content: str,
     """Write a curated, durable memory note (user/feedback/project/reference/insight).
 
     Use this for facts worth carrying into future sessions — not for raw
-    transcript (that's captured automatically by brain) or session summaries
-    (that's claude-mem's job) — only hand-picked, still-true facts.
+    transcript or session context (both come from the recorder automatically)
+    — only hand-picked, still-true facts.
 
     type="insight" is for tentative, evidence-linked pattern observations about
     the user (see goldfish_reflect) — distinct from type="user" (settled facts)
@@ -235,6 +243,10 @@ def goldfish_remember(name: str, description: str, type: str, content: str,
     plan" retiring earlier plans). They stay on disk and searchable but leave
     MEMORY.md, so outdated plans stop loading into every session.
     """
+    # Check every name before writing anything, so a bad name in `supersedes`
+    # cannot leave the new note saved and the call reported as failed.
+    for old in supersedes or []:
+        check_name(old)
     note = Note(name=name, description=description, type=type, body=content)
     path = _store.write(note)
     out: dict[str, Any] = {"written": str(path)}
@@ -365,7 +377,10 @@ def goldfish_status() -> dict[str, Any]:
         status["brain"] = {"ok": False, "error": str(e)}
 
     db = config.claude_mem_db()
-    status["claude_mem"] = {**context_bridge.freshness(db), "db_path": str(db)}
+    # goldfish no longer reads claude-mem for recent context. Its DB, if present, is
+    # an archive: report it, but a missing archive is not a health failure.
+    status["claude_mem"] = {"retired": True, "archive_present": context_bridge.is_available(db),
+                            "db_path": str(db)}
 
     notes = _store.list()
     status["memory_notes"] = {"ok": True, "count": len(notes), "root": str(_store.root),

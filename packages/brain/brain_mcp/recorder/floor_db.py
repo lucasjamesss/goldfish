@@ -101,16 +101,19 @@ DEFAULT_LANES = [
 def write_conn(path: Path | None = None):
     """Open → write one batch → close. Retry on lock contention (P2b measured collisions)."""
     p = str(path or db_path())
-    last = None
-    for attempt in range(6):
+    # Deadline, not a fixed 6 tries (~4s): a search or FTS build can hold the
+    # file for longer, and a recorder tick that gives up just loses 60s.
+    deadline = time.monotonic() + float(os.environ.get("BRAIN_WRITE_WAIT", "45"))
+    delay = 0.2
+    while True:
         try:
             conn = duckdb.connect(p, config=_conn_config())
             break
-        except duckdb.IOException as e:  # lock held by a reader/writer
-            last = e
-            time.sleep(0.2 * (attempt + 1))
-    else:
-        raise last
+        except duckdb.IOException:  # lock held by a reader/writer
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.6, 3.0)
     try:
         yield conn
     finally:
