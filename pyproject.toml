@@ -1,9 +1,23 @@
 [project]
 name = "goldfish"
 version = "0.1.0"
-description = "Unified memory system for AI coding agents — cited transcript search, session-context recall, and curated long-term notes behind one MCP server."
+description = "One MCP server for AI coding agents: cited search over past transcripts, recent session context and curated notes."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Lucas James" }]
+keywords = ["mcp", "mcp-server", "memory", "claude-code", "codex", "ai-agents"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
 # 3.11+: brain-mcp's health check parses DuckDB timestamps such as
 # "2026-01-01 11:00:00.5+11" with datetime.fromisoformat(), which only
 # accepts that form from Python 3.11 on.
@@ -15,6 +29,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/lucasjamesss/goldfish"
+Repository = "https://github.com/lucasjamesss/goldfish"
+Issues = "https://github.com/lucasjamesss/goldfish/issues"
 
 [project.scripts]
 goldfish = "goldfish.cli:main"
@@ -33,14 +49,14 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 extend-exclude = ["packages"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "B"]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
