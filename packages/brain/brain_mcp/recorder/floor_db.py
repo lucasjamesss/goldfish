@@ -23,7 +23,10 @@ def _conn_config() -> dict:
     """Cap DuckDB's RAM. Its default (80% of physical RAM) let one 60s recorder
     tick grow to 13 GB on a 16 GB Mac and push the machine into heavy swap.
     Override with BRAIN_DUCKDB_MEMORY (e.g. '4GB')."""
-    return {"memory_limit": os.environ.get("BRAIN_DUCKDB_MEMORY", "2GB")}
+    # preserve_insertion_order=false lets large INSERT ... SELECT steps spill to
+    # disk instead of failing at the cap; no table here relies on insertion order.
+    return {"memory_limit": os.environ.get("BRAIN_DUCKDB_MEMORY", "2GB"),
+            "preserve_insertion_order": False}
 
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS floor;

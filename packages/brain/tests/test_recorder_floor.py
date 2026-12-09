@@ -206,6 +206,28 @@ class TestDerivedRefresh:
         assert r["total"] == first["total"] + 1
 
 
+    def test_message_fields_come_through_the_single_parse_views(self, home):
+        """The dialect views read every field from one json_extract call per line."""
+        from brain_mcp.recorder import derived, floor_db
+
+        with open(home["origin"], "ab") as f:
+            # tool-result-only user turn: no text, so it is not a message
+            f.write(b'{"type":"user","message":{"role":"user","content":[{"type":"tool_result",'
+                    b'"content":"' + b"x" * 5000 + b'"}]},"timestamp":"2026-12-01T10:00:00Z"}\n')
+            f.write(b'{"type":"assistant","isSidechain":true,"message":{"role":"assistant",'
+                    b'"model":"probe-model","content":[{"type":"text","text":"sidechain probe"}]},'
+                    b'"timestamp":"2026-12-01T10:00:01Z"}\n')
+        _scan()
+        derived.refresh(rebuild_fts=False)
+        with floor_db.read_conn() as c:
+            rows = c.execute("SELECT agent, role, model, text FROM derived.messages "
+                             "ORDER BY line_no").fetchall()
+        assert len(rows) == 4, "three fixture turns plus the sidechain reply; tool result dropped"
+        assert rows[1][1:3] == ("assistant", "claude-sonnet-4-20250514")
+        assert rows[0][3].startswith("Can you explain how async/await works")
+        assert rows[3] == ("claude-code-subagent", "assistant", "probe-model", "sidechain probe")
+
+
 class TestFtsDebounce:
     def test_rebuild_is_debounced_and_tail_stays_searchable(self, home, monkeypatch):
         from brain_mcp.recorder import derived
@@ -254,3 +276,100 @@ class TestSubagentTranscripts:
         assert len(hits) == 2
         c = hits[0]["citation"]
         assert c["agent"] == "claude-code-subagent" and c["sha256"], "citation resolves to the lake"
+
+
+class TestCodexAndMigration:
+    CODEX_SESSION = "019a48d3-4aaf-7ae0-a39d-bbe3e32f3c2e"
+
+    def _codex_home(self, home):
+        from brain_mcp.recorder import floor_db, paths
+
+        root = home["origin"].parent.parent / "codex" / "2026" / "12" / "01"
+        root.mkdir(parents=True)
+        rollout = root / f"rollout-2026-12-01T10-00-00-{self.CODEX_SESSION}.jsonl"
+        lines = [
+            {"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": self.CODEX_SESSION}},
+            {"timestamp": "2026-12-01T10:00:01Z", "type": "response_item",
+             "payload": {"type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": "codex wombatprobe question"}]}},
+            {"timestamp": "2026-12-01T10:00:02Z", "type": "response_item",
+             "payload": {"type": "message", "role": "assistant",
+                         "content": [{"type": "output_text", "text": "codex wombatprobe answer"}]}},
+        ]
+        rollout.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        paths.ensure_layout(["codex_rollout"])
+        with floor_db.write_conn() as c:
+            c.execute("UPDATE floor.lanes SET root_glob = ? WHERE lane = 'codex_rollout'",
+                      [str(root.parent.parent.parent / "**/*.jsonl")])
+        from brain_mcp.recorder.scanner import scan_tick
+        scan_tick(only_lane="codex_rollout")
+
+    def test_codex_messages_get_ids_and_text(self, home):
+        from brain_mcp.recorder import derived, floor_db
+
+        self._codex_home(home)
+        derived.refresh(rebuild_fts=False)
+        with floor_db.read_conn() as c:
+            rows = c.execute("SELECT msg_id, agent, role, text FROM derived.messages "
+                             "WHERE agent = 'codex' ORDER BY line_no").fetchall()
+            cols = [r[0] for r in c.execute(
+                "SELECT column_name FROM duckdb_columns() WHERE schema_name = 'derived' "
+                "AND table_name = 'messages'").fetchall()]
+        assert [r[2:] for r in rows] == [("user", "codex wombatprobe question"),
+                                         ("assistant", "codex wombatprobe answer")]
+        assert all(r[0].startswith(f"codex:{self.CODEX_SESSION}:") and r[1] == "codex" for r in rows)
+        assert tuple(cols) == derived.MESSAGE_COLUMNS, "no stray union columns"
+
+    def test_old_table_is_migrated_and_backfilled(self, home):
+        """A table built by the old derivation (stray columns, no Codex rows, no
+        version) loses the stray columns and gets a full pass that adds the rows."""
+        from brain_mcp.recorder import derived, floor_db
+
+        _scan()
+        self._codex_home(home)
+        derived.refresh(rebuild_fts=False)
+        with floor_db.write_conn() as c:
+            c.execute("DELETE FROM derived.messages WHERE agent = 'codex'")
+            c.execute('ALTER TABLE derived.messages ADD COLUMN "\'codex\'" VARCHAR')
+            c.execute("DELETE FROM derived.version")
+        r = derived.refresh(rebuild_fts=False)
+        assert r["full_pass"] is True and r["new_messages"] == 2
+        assert "full_pass" not in derived.refresh(rebuild_fts=False), "only once"
+        with floor_db.read_conn() as c:
+            cols = [x[0] for x in c.execute(
+                "SELECT column_name FROM duckdb_columns() WHERE schema_name = 'derived' "
+                "AND table_name = 'messages'").fetchall()]
+        assert tuple(cols) == derived.MESSAGE_COLUMNS
+
+    def test_tiny_slices_give_the_same_messages(self, home, monkeypatch):
+        from brain_mcp.recorder import derived, floor_db
+
+        _scan()
+        self._codex_home(home)
+        monkeypatch.setattr(derived, "_slice_bytes", lambda: 1)  # one line per slice
+        r = derived.refresh(rebuild_fts=True)
+        with floor_db.read_conn() as c:
+            n = c.execute("SELECT count(*), count(DISTINCT msg_id) FROM derived.messages").fetchone()
+        assert r["new_messages"] == n[0] == n[1] == 5, "3 fixture turns + 2 codex, no duplicates"
+
+
+class TestSliceSplitting:
+    def test_out_of_memory_splits_down_to_single_lines(self):
+        import duckdb
+        from brain_mcp.recorder import derived
+
+        done = []
+
+        class Conn:
+            def execute(self, sql, args):
+                ranges = [tuple(args[i:i + 4]) for i in range(0, len(args), 4)]
+                lines = sum(hi - lo + 1 for _, _, lo, hi in ranges)
+                if lines > 2 or any(lo <= 7 <= hi for _, _, lo, hi in ranges):
+                    raise duckdb.OutOfMemoryException("too big")
+                done.extend(ranges)
+
+        skipped = []
+        derived._insert_slice(Conn(), "{cond}", [], [("f", 1, 1, 10), ("g", 1, 1, 2)], skipped)
+        covered = sorted((f, n) for f, _, lo, hi in done for n in range(lo, hi + 1))
+        assert covered == [("f", n) for n in range(1, 11) if n != 7] + [("g", 1), ("g", 2)]
+        assert skipped == [{"file_id": "f", "witness_gen": 1, "line_no": 7}]
