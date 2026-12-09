@@ -16,8 +16,25 @@ Homepage = "https://github.com/lucasjamesss/goldfish"
 [project.scripts]
 goldfish = "goldfish.cli:main"
 
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.17",
+]
+
 [tool.uv.sources]
 brain-mcp = { path = "packages/brain", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["packages"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
 
 [build-system]
 requires = ["hatchling"]

@@ -106,7 +106,7 @@ def _brain_api():
         from brain_mcp.recorder import api as brain_api
         from brain_mcp.recorder.paths import db_path
     except ImportError:
-        raise RuntimeError("brain-mcp not installed — see packages/brain in the goldfish repo")
+        raise RuntimeError("brain-mcp not installed — see packages/brain in the goldfish repo") from None
     if not db_path().exists():
         raise RuntimeError("no transcript history on this machine (only Claude Code / Codex sessions are recorded)")
     return brain_api
