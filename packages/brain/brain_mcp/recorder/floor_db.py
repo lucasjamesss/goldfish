@@ -9,6 +9,7 @@ The DB is a cache: every table here is re-derivable from lake/ + manifest/.
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +17,13 @@ from pathlib import Path
 import duckdb
 
 from .paths import db_path
+
+
+def _conn_config() -> dict:
+    """Cap DuckDB's RAM. Its default (80% of physical RAM) let one 60s recorder
+    tick grow to 13 GB on a 16 GB Mac and push the machine into heavy swap.
+    Override with BRAIN_DUCKDB_MEMORY (e.g. '4GB')."""
+    return {"memory_limit": os.environ.get("BRAIN_DUCKDB_MEMORY", "2GB")}
 
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS floor;
@@ -96,7 +104,7 @@ def write_conn(path: Path | None = None):
     last = None
     for attempt in range(6):
         try:
-            conn = duckdb.connect(p)
+            conn = duckdb.connect(p, config=_conn_config())
             break
         except duckdb.IOException as e:  # lock held by a reader/writer
             last = e
@@ -119,7 +127,7 @@ def read_conn(path: Path | None = None, wait_secs: float = 90.0):
     delay = 0.2
     while True:
         try:
-            conn = duckdb.connect(p, read_only=True)
+            conn = duckdb.connect(p, read_only=True, config=_conn_config())
             break
         except duckdb.IOException:
             if time.monotonic() >= deadline:

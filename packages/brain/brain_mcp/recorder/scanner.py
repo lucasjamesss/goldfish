@@ -58,6 +58,12 @@ def scan_tick(only_lane: str | None = None) -> dict:
         agent = lane_row["agent"]
         counts: dict[str, int] = {}
         skipped_no_session = 0
+        # Ingest state is keyed by (lane, session). Two origin files that share a
+        # session id (e.g. a worktree "bridge-session" stub next to the real
+        # transcript) would otherwise alternate as "rewrites" and open a new
+        # full-copy generation on every pass. Visit only the largest per session.
+        by_session: dict[str, Path] = {}
+        skipped_duplicate = 0
         for f in glob.glob(str(Path(lane_row["root_glob"]).expanduser()), recursive=True):
             p = Path(f)
             if not p.is_file() or p.name.startswith("."):
@@ -66,6 +72,19 @@ def scan_tick(only_lane: str | None = None) -> dict:
             if session is None:
                 skipped_no_session += 1
                 continue
+            prev = by_session.get(session)
+            if prev is None:
+                by_session[session] = p
+                continue
+            skipped_duplicate += 1
+            try:
+                if p.stat().st_size > prev.stat().st_size:
+                    by_session[session] = p
+            except OSError:
+                pass
+        if skipped_duplicate:
+            counts["skipped_duplicate_session"] = skipped_duplicate
+        for session, p in by_session.items():
             try:
                 verdict = visit_origin(lane, agent, p, session)
             except Exception as e:  # one bad file must not block the lane
