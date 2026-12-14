@@ -393,7 +393,20 @@ def goldfish_status() -> dict[str, Any]:
     return status
 
 
+WRITE_TOOLS = ("goldfish_remember", "goldfish_save_chat")
+
+
+def apply_read_only() -> None:
+    """Drop the write tools when GOLDFISH_READ_ONLY=1 (e.g. for a chat app that should only read)."""
+    import os
+
+    if os.environ.get("GOLDFISH_READ_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        for name in WRITE_TOOLS:
+            mcp.remove_tool(name)
+
+
 def main() -> None:
+    apply_read_only()
     mcp.run()
 
 

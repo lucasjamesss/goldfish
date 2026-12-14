@@ -139,3 +139,19 @@ def test_supersede_hides_old_note_from_index(server):
     assert out["superseded"] == ["plan-v1"] and out["not_found"] == ["missing"]
     old = server.goldfish_recall(name="plan-v1")
     assert old["superseded_by"] == "plan-v2"
+
+
+def test_read_only_env_drops_write_tools(monkeypatch):
+    import asyncio
+
+    from goldfish import server
+
+    monkeypatch.setenv("GOLDFISH_READ_ONLY", "1")
+    server.apply_read_only()
+    try:
+        names = {t.name for t in asyncio.run(server.mcp.list_tools())}
+        assert "goldfish_search" in names and "goldfish_recall" in names
+        assert not names & set(server.WRITE_TOOLS)
+    finally:
+        server.mcp.add_tool(server.goldfish_remember, title="Write a curated, durable memory note")
+        server.mcp.add_tool(server.goldfish_save_chat, title="Save a summary of this conversation")
