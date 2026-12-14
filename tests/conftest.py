@@ -17,6 +17,7 @@ import pytest
 _SANDBOX = tempfile.mkdtemp(prefix="goldfish-tests-")
 atexit.register(shutil.rmtree, _SANDBOX, ignore_errors=True)
 os.environ["GOLDFISH_MEMORY_HOME"] = os.path.join(_SANDBOX, "memory")
+os.environ["GOLDFISH_WIKI_HOME"] = os.path.join(_SANDBOX, "wiki")
 os.environ["BRAIN_HOME"] = os.path.join(_SANDBOX, "brain")
 os.environ["CLAUDE_MEM_DB"] = os.path.join(_SANDBOX, "claude-mem.db")
 
@@ -38,4 +39,7 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_HOME", str(tmp_path / "brain"))
     monkeypatch.setenv("CLAUDE_MEM_DB", str(tmp_path / "claude-mem.db"))
     monkeypatch.setattr(srv, "_store", MemoryStore(tmp_path / "memory"))
+    from goldfish.wiki import WikiStore
+
+    monkeypatch.setattr(srv, "_wiki", WikiStore(tmp_path / "wiki"))
     return srv

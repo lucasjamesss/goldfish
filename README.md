@@ -3,8 +3,9 @@
 [![CI](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml/badge.svg)](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml)
 
 goldfish is a local MCP server that gives AI coding agents one place to look things up: cited
-search over your past Claude Code and Codex sessions, a digest of your newest sessions, and a
-small set of notes the agent keeps about you and your projects. It works with
+search over your past Claude Code and Codex sessions, a digest of your newest sessions, a
+small set of notes the agent keeps about you and your projects, and a wiki the agent compiles
+from all of it and keeps current. It works with
 Claude Code, Codex and the Claude desktop app.
 
 Everything stays on your machine. At runtime goldfish makes no network calls.
@@ -25,10 +26,11 @@ behind one server, so the agent has one place to ask and you have one thing to i
               goldfish serve
             /        |        \
            v         v         v
-     brain-mcp   claude-mem    notes
-     ~/.brain    archive       ~/.goldfish/memory
-                 (optional,
-                  read-only)
+     brain-mcp   claude-mem    notes ──────────┐
+     ~/.brain    archive       ~/.goldfish/    │ compiled by the agent
+        │        (optional,    memory          v
+        │         read-only)                  wiki
+        └───────────────────────────────────> ~/.goldfish/wiki
 ```
 
 | Tier | Where the data lives | Tools |
@@ -36,6 +38,7 @@ behind one server, so the agent has one place to ask and you have one thing to i
 | Transcript history | [brain-mcp](https://github.com/mordechaipotash/brain-mcp), vendored in `packages/brain`. It copies session files byte for byte into an append-only store under `~/.brain` and indexes them in DuckDB for full-text (BM25) search. | `goldfish_search`, `goldfish_reflect` |
 | Recent sessions | brain-mcp's message table: the newest sessions, each with its opening ask and latest reply, so it is never staler than the last recorder run. An old [claude-mem](https://github.com/thedotmack/claude-mem) SQLite database, if present, is opened read-only and appended as a labelled archive. | `goldfish_context` |
 | Notes | Markdown files with frontmatter in `~/.goldfish/memory`, written by goldfish. | `goldfish_remember`, `goldfish_recall`, `goldfish_save_chat`, `goldfish_persona` |
+| Wiki | Interlinked markdown pages in `~/.goldfish/wiki`, written by the agent from the tiers above; goldfish keeps the index, the log, sources and backlinks. See [The wiki](#the-wiki). | `goldfish_wiki`, `goldfish_wiki_write`, `goldfish_wiki_lint` |
 
 **Capture.** brain-mcp adds Stop and SessionEnd hooks to `~/.claude/settings.json` that copy each
 Claude Code turn into a spool. On macOS a LaunchAgent runs `brain-mcp record` every 60 seconds:
@@ -58,11 +61,67 @@ searchable after the next run.
 | `goldfish_save_chat(title, summary)` | Save a conversation summary as a `chat` note. Meant for chat apps that keep no transcripts on disk. |
 | `goldfish_reflect(focus?, limit_per_query?)` | Cited excerpts of the user's own messages for 16 fixed phrases such as "I keep" or "tired of", or for one `focus` phrase. It returns evidence and draws no conclusions. |
 | `goldfish_persona()` | The contents of `PERSONA.md`. |
+| `goldfish_wiki(page?, query?)` | The compiled wiki. No arguments: the index and the latest log entries. `page`: one page with its sources and backlinks (`"schema"` returns the conventions). `query`: matching pages. |
+| `goldfish_wiki_write(page, title, category, summary, content, sources?, op?)` | Create or replace a page. Sources are merged with the page's existing ones; `index.md` and `log.md` are updated; links to pages that do not exist are reported. |
+| `goldfish_wiki_lint(stale_days?, recent_sessions?)` | Health check with no model call: broken links, orphans, pages without sources, pages older than a note they cite, stale pages, open contradictions. Also the ingest queue: notes and recent sessions no page cites yet. |
 | `goldfish_status()` | Health of each tier: brain-mcp's freshness per capture lane, whether a claude-mem archive exists, and note counts (including superseded notes). |
 
 The server's MCP instructions tell the agent how to use these. For example, it should save
 corrections from the user as `feedback` notes, and in chat apps call `goldfish_recall` at the
 start of a conversation and `goldfish_save_chat` before it ends.
+
+## The wiki
+
+The other tiers store raw material. Asked a question, an agent has to find the right fragments
+and piece them together again, every time. The wiki is the compiled layer on top: the agent
+writes a page per project, person, tool, decision or concept, links the pages, and updates them
+as new sessions and notes arrive. The synthesis is done once and kept current. This is Andrej
+Karpathy's [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern;
+goldfish supplies the raw sources and the bookkeeping, the agent supplies the writing.
+
+```
+~/.goldfish/wiki/
+  <page>.md    one page each: frontmatter (title, category, summary, dates, sources) and a body
+               with sections such as Now, Details, Decisions, Contradictions, Open questions, Related
+  index.md     generated catalog, one line per page, grouped by category
+  log.md       append-only: "## [2026-01-02] ingest | Page title"
+  SCHEMA.md    the conventions; written once, yours to edit
+```
+
+Three operations, all driven by the server's MCP instructions:
+
+- **Query.** The agent reads `index.md`, opens the pages that fit, and falls back to notes and
+  transcripts for what the pages lack. `goldfish_search` lists matching wiki pages before raw
+  hits. A synthesis worth keeping is filed back as an `answer` page.
+- **Ingest.** When a session decides or changes something that outlives it, the agent updates
+  every page it touches and cites the source (`session:<id>`, `note:<name>`, `url:`, `file:`).
+  A source that disagrees with a page is recorded under "Contradictions" with both sides cited.
+- **Lint.** `goldfish_wiki_lint` reports what is broken, stale or unsourced and what has not
+  been compiled yet, with the next steps in order. The check runs no model; fixing is the
+  agent's work.
+
+Pages are plain markdown with `[[links]]`, so the folder opens as an Obsidian vault, and
+`git init` in it gives you history.
+
+To start a wiki, ask the agent: "Run goldfish_wiki_lint and compile the ingest queue into wiki
+pages." To give every Claude Code session a short brief (the page count, plus the "Now" section
+of the page named after the folder you are working in), add a SessionStart hook to
+`~/.claude/settings.json`:
+
+```json
+{"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+  "command": "~/.local/share/goldfish/.venv/bin/goldfish wiki brief --cwd \"$PWD\""}]}]}}
+```
+
+It prints nothing until the wiki has pages.
+
+`integrations/skills/wiki-ingest` is a Claude Code skill that runs the whole upkeep pass (this
+session, then the notes queue, the sessions queue and the lint findings). Link it once, then type
+`/wiki-ingest`:
+
+```bash
+ln -s ~/.local/share/goldfish/integrations/skills/wiki-ingest ~/.claude/skills/wiki-ingest
+```
 
 ## Requirements
 
@@ -151,6 +210,12 @@ uv run goldfish recall project-setup
 uv run goldfish recall --query "dev env"
 uv run goldfish reflect --focus "decisions I keep reversing"
 uv run goldfish persona
+uv run goldfish wiki index
+uv run goldfish wiki read my-project
+uv run goldfish wiki write my-project --title "My project" --category project --summary "What it is." --file body.md --source note:project-setup
+uv run goldfish wiki lint
+uv run goldfish wiki log
+uv run goldfish wiki brief --cwd ~/code/my-project
 ```
 
 ## Configuration
@@ -158,6 +223,8 @@ uv run goldfish persona
 | Variable | Default | Used for |
 |---|---|---|
 | `GOLDFISH_MEMORY_HOME` | `~/.goldfish/memory` | Notes folder |
+| `GOLDFISH_WIKI_HOME` | `~/.goldfish/wiki` | Wiki folder |
+| `GOLDFISH_READ_ONLY` | unset | Set to `1` to serve only the read tools |
 | `CLAUDE_MEM_DB` | `~/.claude-mem/claude-mem.db` | old claude-mem database, appended by `goldfish_context` as an archive if present |
 | `BRAIN_HOME` | `~/.brain` | brain-mcp's transcript store and index |
 | `GOLDFISH_HOME` | `~/.local/share/goldfish` | Install folder (installer and uninstaller) |
@@ -183,7 +250,8 @@ Nothing else depends on them.
 
 ## Privacy
 
-- All data stays on your machine: transcripts in `~/.brain`, notes in `~/.goldfish/memory`.
+- All data stays on your machine: transcripts in `~/.brain`, notes in `~/.goldfish/memory`, wiki
+  pages in `~/.goldfish/wiki`.
 - brain-mcp keeps an exact copy of every recorded session, including anything sensitive that was
   pasted into one. `uv run --directory packages/brain brain-mcp scan-secrets` lists the
   credentials it finds without printing them, and `brain-mcp redact` replaces a line range with
