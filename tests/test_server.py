@@ -8,6 +8,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 EXPECTED_TOOLS = {
     "goldfish_search", "goldfish_context", "goldfish_remember", "goldfish_save_chat",
     "goldfish_recall", "goldfish_reflect", "goldfish_persona", "goldfish_status",
+    "goldfish_wiki", "goldfish_wiki_write", "goldfish_wiki_lint",
 }
 
 
@@ -155,3 +156,5 @@ def test_read_only_env_drops_write_tools(monkeypatch):
     finally:
         server.mcp.add_tool(server.goldfish_remember, title="Write a curated, durable memory note")
         server.mcp.add_tool(server.goldfish_save_chat, title="Save a summary of this conversation")
+        server.mcp.add_tool(server.goldfish_wiki_write, title="Create or update a wiki page")
+        server.mcp.add_tool(server.goldfish_wiki_lint, title="Wiki health check and ingest queue")

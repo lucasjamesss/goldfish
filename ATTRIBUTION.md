@@ -39,5 +39,12 @@ behind one MCP server. The MIT license in [LICENSE](LICENSE) covers goldfish's o
   Docker setup and `plugin/.mcp.json`. One file is extra: `.codex-marketplace-install.json`,
   written by Codex's plugin installer, which records the upstream commit.
 
+## LLM Wiki (idea only)
+
+- Source: Andrej Karpathy, [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+- Used for: the design of the wiki tier (`goldfish/wiki.py`): raw sources, a wiki the LLM
+  maintains, a schema file, and the ingest, query and lint operations with `index.md` and
+  `log.md`. No code or text is copied; the gist describes a pattern and ships no code.
+
 If you maintain either project and would like the attribution or the vendoring changed, please
 open an issue.

@@ -1,4 +1,8 @@
-"""Goldfish MCP server — one set of tools over three memory tiers:
+"""Goldfish MCP server — one set of tools over four memory tiers:
+
+  goldfish_wiki       -> wiki (compiled knowledge: index, pages, backlinks; read first)
+  goldfish_wiki_write -> wiki (create or update a page; index and log kept by goldfish)
+  goldfish_wiki_lint  -> wiki (health check plus the queue of notes/sessions to ingest)
 
   goldfish_search    -> brain (full transcript history, cited file+line+sha256)
   goldfish_context   -> brain (newest sessions: opening ask + latest reply)
@@ -11,7 +15,7 @@
                         never a synthesized conclusion; see its docstring)
   goldfish_persona   -> memory_notes (PERSONA.md — every insight note
                         accumulated so far, as one evolving document)
-  goldfish_status    -> health across all three backends
+  goldfish_status    -> health across all backends
 
 brain-mcp and claude-mem each remain independently installable and useful; this
 server does not replace them, it gives a caller one place to ask "what do we
@@ -29,6 +33,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from . import config
 from . import context_bridge
+from .wiki import CATEGORIES as WIKI_CATEGORIES, WikiStore
 from memory_notes import MemoryStore, Note
 from memory_notes.store import check_name
 
@@ -54,10 +59,33 @@ mcp = _MCPServer(
     "goldfish",
     title="goldfish — unified memory",
     instructions=(
-        "One MCP server over three memory tiers for AI coding agents: "
+        "One MCP server over four memory tiers for AI coding agents: "
+        "goldfish_wiki (compiled wiki: interlinked pages you write and keep current), "
         "goldfish_search (brain-mcp: full cited transcript history), "
         "goldfish_context (brain-mcp: newest sessions, opening ask + latest reply), "
         "goldfish_remember/goldfish_recall (memory_notes: curated durable facts). "
+        "\n\n"
+        "The wiki is the compiled layer (the LLM Wiki pattern): knowledge is built once "
+        "from notes and sessions and then kept current, instead of being re-derived from "
+        "fragments on every question. You are its maintainer; goldfish does the "
+        "bookkeeping (index, log, sources, backlinks). Three operations. "
+        "QUERY: for any question about the user, a project, a person, a tool or a past "
+        "decision, call goldfish_wiki() for the index, open the pages that fit, and go "
+        "to goldfish_search / goldfish_recall only for what the pages lack. When your "
+        "answer is a synthesis worth keeping (a comparison, an analysis, a connection), "
+        "file it back with goldfish_wiki_write(category='answer'). "
+        "INGEST: when a session decided, built, learnt or changed something that "
+        "outlives it, update every page it touches before you finish (the project page's "
+        "'## Now', '## Decisions', a new page for a new entity), citing "
+        "session:<id>, note:<name>, url: or file: sources. Read the page first and keep "
+        "what is still true: goldfish_wiki_write replaces the body. When a new source "
+        "disagrees with a page, record both sides under '## Contradictions'; never "
+        "silently pick one. "
+        "LINT: goldfish_wiki_lint() lists broken links, orphans, pages older than their "
+        "sources and the queue of notes and sessions no page cites yet. Work it when the "
+        "user asks to tidy or compile memory, or when you have spare turns. "
+        "Conventions live in SCHEMA.md (returned by goldfish_wiki(page='schema')). Never "
+        "write secrets into a page. "
         "\n\n"
         "Persona evaluation — entirely at your own discretion, never required: "
         "goldfish_reflect gathers raw cited evidence of the user's own recurring "
@@ -92,6 +120,7 @@ mcp = _MCPServer(
 )
 
 _store = MemoryStore(config.memory_home())
+_wiki = WikiStore(config.wiki_home())
 
 
 @mcp.tool(title="Search full transcript history (cited or abstained)",
@@ -114,6 +143,11 @@ def goldfish_search(query: str, agent: Optional[str] = None, limit: int = 10) ->
     except Exception as e:  # noqa: BLE001 - no brain data must not hide note matches
         result = {"error": f"transcript search unavailable: {e}"}
     notes = _search_notes(query, min(limit, 5))
+    pages = _wiki.search(query, limit=3)
+    if pages:
+        result = {"wiki": pages,
+                  "wiki_first": "compiled wiki pages match: open them with goldfish_wiki(page=...) before reading raw hits",
+                  **result}
     if not notes:
         return result
     # Curated notes are hand-picked and current; raw transcript is evidence. Notes go first.
@@ -296,6 +330,83 @@ def goldfish_recall(name: Optional[str] = None, query: Optional[str] = None, typ
                        **({"superseded_by": n.superseded_by} if n.superseded_by else {})} for n in notes]}
 
 
+@mcp.tool(title="Read the compiled wiki: index, a page, or a search", annotations={"readOnlyHint": True})
+def goldfish_wiki(page: Optional[str] = None, query: Optional[str] = None) -> dict[str, Any]:
+    """The compiled wiki — read this before raw notes or transcripts.
+
+    No arguments: the index (every page, one line each, by category) and the last
+    log entries. `page`: that page in full, with its sources and the pages linking
+    to it (`page="schema"` returns the conventions). `query`: pages matching it.
+
+    Pages are the maintained synthesis of notes and sessions: current state,
+    decisions, contradictions already flagged, links to related pages. Cite a page
+    as wiki:<name>; follow its sources when the user needs the primary record.
+    """
+    if page:
+        if page.lower() == "schema":
+            _wiki.ensure()
+            return {"schema": _wiki.schema_path.read_text()}
+        try:
+            p = _wiki.read(page)
+        except FileNotFoundError as e:
+            return {"error": str(e), "similar": _wiki.search(page.replace("-", " "), limit=5)}
+        return {"page": p.name, "title": p.title, "category": p.category, "summary": p.summary,
+                "created": p.created, "updated": p.updated, "sources": p.sources, "links": p.links(),
+                "backlinks": _wiki.backlinks(p.name), "body": p.body}
+    if query:
+        return {"pages": _wiki.search(query, limit=8)}
+    if not _wiki.exists():
+        return {"pages": 0, "empty": "the wiki has no pages yet: call goldfish_wiki_lint() for the ingest queue, "
+                                     "then create pages with goldfish_wiki_write",
+                "categories": list(WIKI_CATEGORIES)}
+    _wiki.ensure()
+    return {"index": _wiki.index_path.read_text(), "recent_log": _wiki.log_tail(8), **_wiki.status()}
+
+
+@mcp.tool(title="Create or update a wiki page")
+def goldfish_wiki_write(page: str, title: str, category: str, summary: str, content: str,
+                        sources: Optional[list[str]] = None, op: str = "ingest",
+                        log_note: str = "") -> dict[str, Any]:
+    """Create or replace one wiki page; goldfish updates index.md and log.md.
+
+    `page`: lowercase-hyphenated name ("my-app"). `category`: person, project,
+    client, tool, concept, decision, howto, answer or topic. `summary`: one line that
+    lets a reader decide from the index whether to open the page. `content`: the
+    markdown body without the H1 — sections "## Now", "## Details", "## Decisions",
+    "## Contradictions", "## Open questions", "## Related" as they apply; link other
+    pages as [[page-name]].
+
+    `content` REPLACES the body: to update a page, read it first and send the whole
+    revised body. `sources` are merged with the page's existing ones — pass the new
+    ones: "note:<name>", "session:<id>", "url:<link>", "file:<path>". `op` is what
+    this write is: "ingest" (folding in a source), "query" (filing an answer back),
+    "lint" (a fix from the health check) or "edit". A single source usually touches
+    several pages; write each one.
+    """
+    return _wiki.write(page, title, category, summary, content, sources=sources, op=op, note=log_note)
+
+
+@mcp.tool(title="Wiki health check and ingest queue", annotations={"readOnlyHint": False})
+def goldfish_wiki_lint(stale_days: int = 30, recent_sessions: int = 15) -> dict[str, Any]:
+    """Health-check the wiki and list what is waiting to be compiled.
+
+    Findings: broken [[links]], orphan pages, pages with no sources, pages older
+    than a note they cite, pages not updated in `stale_days`, pages with open
+    contradictions or open questions. The ingest queue lists curated notes and
+    recent sessions that no page cites yet. `next_steps` says what to do, in order.
+    The check is deterministic (no model call); the fixing is yours. Each run is
+    recorded in the wiki log.
+    """
+    sessions: list[dict[str, Any]] = []
+    try:
+        for s in _brain_api().session_digests(limit=recent_sessions, chars=160)["sessions"]:
+            sessions.append({"session_id": s["session_id"], "agent": s["agent"], "last": s["last_ts"],
+                             "messages": s["n_messages"], "opening_ask": s["opening_ask"]})
+    except Exception:  # noqa: BLE001 - no transcript DB: lint the pages and notes we do have
+        pass
+    return _wiki.lint(notes=_store.list(), sessions=sessions, stale_days=stale_days)
+
+
 DEFAULT_REFLECTION_QUERIES = [
     "frustrated", "annoying", "I hate when", "why does this keep happening",
     "I always", "I never", "every time I", "I keep",
@@ -366,9 +477,9 @@ def goldfish_persona() -> dict[str, Any]:
     return {"available": True, "insight_count": insight_count, "content": content}
 
 
-@mcp.tool(title="Health across all three memory tiers", annotations={"readOnlyHint": True})
+@mcp.tool(title="Health across all memory tiers", annotations={"readOnlyHint": True})
 def goldfish_status() -> dict[str, Any]:
-    """Health summary across all three memory tiers."""
+    """Health summary across all memory tiers."""
     status: dict[str, Any] = {}
 
     try:
@@ -385,6 +496,7 @@ def goldfish_status() -> dict[str, Any]:
     notes = _store.list()
     status["memory_notes"] = {"ok": True, "count": len(notes), "root": str(_store.root),
                               "superseded": sum(1 for n in notes if n.superseded_by)}
+    status["wiki"] = _wiki.status()
     status["persona"] = {
         "insight_count": len(_store.list(type="insight")),
         "path": str(_store.persona_path),
@@ -393,7 +505,7 @@ def goldfish_status() -> dict[str, Any]:
     return status
 
 
-WRITE_TOOLS = ("goldfish_remember", "goldfish_save_chat")
+WRITE_TOOLS = ("goldfish_remember", "goldfish_save_chat", "goldfish_wiki_write", "goldfish_wiki_lint")
 
 
 def apply_read_only() -> None:

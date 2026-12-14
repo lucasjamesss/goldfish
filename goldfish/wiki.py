@@ -48,7 +48,7 @@ sources and backlinks. You (the user) read it, steer it, and edit this file as t
 
 - One page per thing worth knowing about across sessions: a person, project, client, tool, concept, decision, a
   how-to, or a filed answer to a question worth keeping.
-- Page names are lowercase-hyphenated (`autyr`, `goldfish`, `deploy-autyr-site`). Link pages with `[[page]]`.
+- Page names are lowercase-hyphenated (`my-app`, `goldfish`, `deploy-my-app`). Link pages with `[[page]]`.
 - `summary` is one line that lets an agent decide from `index.md` alone whether to open the page.
 - Body sections, in this order, leaving out the ones that do not apply:
   - `## Now`: what is true at present, newest first, with dates.
@@ -86,7 +86,7 @@ def check_page(name: str) -> str:
         or name in _RESERVED
     ):
         raise ValueError(
-            f"invalid page name {name!r}: use lowercase letters, digits and hyphens, e.g. 'autyr-site' "
+            f"invalid page name {name!r}: use lowercase letters, digits and hyphens, e.g. 'my-app' "
             "(not index, log or schema)"
         )
     return name
@@ -376,6 +376,30 @@ class WikiStore:
             "last_ingest": self.last_op("ingest"),
             "next_steps": _next_steps(findings, queue, len(pages)),
         }
+
+    def brief(self, cwd: str | Path | None = None, max_chars: int = 1400) -> str:
+        """A few lines for the start of a session: where the wiki is, and the '## Now' of the pages that match
+        the working directory (a page matches when its name is one of the path's folder names). Empty string
+        when there are no pages, so a hook prints nothing on a machine that has not built a wiki."""
+        pages = self.pages()
+        if not pages:
+            return ""
+        parts = [re.sub(r"[^a-z0-9]+", "-", part.lower()).strip("-") for part in Path(cwd or ".").parts]
+        by_name = {p.name: p for p in pages}
+        hits = [by_name[part] for part in dict.fromkeys(reversed(parts)) if part in by_name][:2]
+        out = [f"goldfish wiki: {len(pages)} compiled pages at {self.root} (goldfish_wiki() for the index; "
+               "read pages before raw notes; update the pages this session changes)."]
+        budget = max_chars - len(out[0]) - 1  # each added block costs its text plus one newline
+        for p in hits:
+            if budget < 80:
+                break
+            now = _section(p.body, "Now")
+            text = f"[[{p.name}]] {p.summary} (updated {p.updated})" + (f"\nNow:\n{now}" if now else "")
+            if len(text) > budget:
+                text = text[:max(budget - 1, 0)].rstrip() + "…"
+            out.append(text)
+            budget -= len(text) + 1
+        return "\n".join(out)
 
     def status(self) -> dict[str, Any]:
         pages = self.pages()
