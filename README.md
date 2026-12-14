@@ -115,6 +115,14 @@ of the page named after the folder you are working in), add a SessionStart hook 
 
 It prints nothing until the wiki has pages.
 
+`integrations/skills/wiki-ingest` is a Claude Code skill that runs the whole upkeep pass (this
+session, then the notes queue, the sessions queue and the lint findings). Link it once, then type
+`/wiki-ingest`:
+
+```bash
+ln -s ~/.local/share/goldfish/integrations/skills/wiki-ingest ~/.claude/skills/wiki-ingest
+```
+
 ## Requirements
 
 - macOS. Linux works with one extra step (see [Limits](#limits)). Windows is not supported.
