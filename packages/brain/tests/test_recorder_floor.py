@@ -386,3 +386,48 @@ class TestRead:
         got = api.read_messages(c["file"], c["lines"][0], around=1, chars=20)["messages"]
         assert [m["text"] for m in got[1:]] == ["first zebracorn", "y" * 20 + " …"]
         assert len(got) == 3 and "error" in api.read_messages(c["file"], 999)
+
+
+class TestShare:
+    def _old(self, home):
+        os.utime(home["origin"], (1, 1))
+
+    def test_a_finished_lake_file_becomes_a_clone_and_survives_its_original(self, home, monkeypatch):
+        from brain_mcp.recorder import share
+
+        _scan()
+        before, inode = _lake(home).read_bytes(), _lake(home).stat().st_ino
+        assert share.share_tick() == {}, "changed less than a day ago"
+        self._old(home)
+        if not share._clone(str(home["origin"]), str(home["home"] / "probe")):
+            pytest.skip("this disk cannot clone files")
+        assert share.share_tick() == {"files": 1, "bytes_now_shared": len(before)}
+        assert _lake(home).stat().st_ino != inode and _lake(home).stat().st_mode & 0o777 == 0o600
+        assert share.share_tick() == {}, "only once"
+        with open(home["origin"], "r+b") as f:
+            f.write(b"XXXX")  # the original is changed in place, then deleted
+        assert _lake(home).read_bytes() == before
+        home["origin"].unlink()
+        assert _lake(home).read_bytes() == before
+
+    def test_a_transcript_that_grows_again_is_recorded_as_before(self, home):
+        from brain_mcp.recorder import share
+
+        _scan()
+        self._old(home)
+        share.share_tick()
+        _append(home, _line("user", "zebracorn"))
+        assert _lake(home).read_bytes() == home["origin"].read_bytes()
+        assert _rows("SELECT shared FROM files") == [(0,)]
+
+    def test_a_different_original_is_never_taken(self, home, monkeypatch):
+        """Same size, other bytes: the scanner sees no change, and the lake must keep what it holds."""
+        from brain_mcp.recorder import share
+
+        _scan()
+        before = _lake(home).read_bytes()
+        home["origin"].write_bytes(before.replace(b"async", b"ASYNC"))
+        self._old(home)
+        share.share_tick()
+        assert _lake(home).read_bytes() == before
+        assert not list(_lake(home).parent.glob(".*")), "no leftover"

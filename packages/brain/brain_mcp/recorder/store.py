@@ -31,7 +31,9 @@ CREATE TABLE files (
   lane TEXT NOT NULL, session TEXT NOT NULL, agent TEXT NOT NULL, abs_path TEXT NOT NULL,
   gen INTEGER NOT NULL, offset INTEGER NOT NULL, line_no INTEGER NOT NULL,
   prefix_sha256 TEXT NOT NULL,   -- sha256 of bytes [0, offset)
-  captured_at TEXT NOT NULL, PRIMARY KEY (lane, session));
+  captured_at TEXT NOT NULL,
+  shared INTEGER NOT NULL DEFAULT 0,  -- the lake file is a clone of abs_path, or cannot be (share.py)
+  PRIMARY KEY (lane, session));
 CREATE TABLE messages (
   id INTEGER PRIMARY KEY, lane TEXT NOT NULL, session_id TEXT NOT NULL, gen INTEGER NOT NULL,
   line_no INTEGER NOT NULL, agent TEXT NOT NULL, role TEXT NOT NULL, model TEXT,
@@ -134,10 +136,10 @@ def save_state(c: sqlite3.Connection, *row) -> None:
     """(lane, session, agent, abs_path, gen, offset, line_no, prefix_sha256, captured_at).
     A real origin path replaces a spool:// one and is never replaced by it."""
     c.execute(
-        "INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (lane, session) DO UPDATE SET "
+        "INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,0) ON CONFLICT (lane, session) DO UPDATE SET "
         "abs_path = CASE WHEN excluded.abs_path LIKE 'spool://%' THEN abs_path ELSE excluded.abs_path END, "
         "gen = excluded.gen, offset = excluded.offset, line_no = excluded.line_no, "
-        "prefix_sha256 = excluded.prefix_sha256, captured_at = excluded.captured_at", row)
+        "prefix_sha256 = excluded.prefix_sha256, captured_at = excluded.captured_at, shared = 0", row)
 
 
 # ── rebuilding ────────────────────────────────────────────────────────────────

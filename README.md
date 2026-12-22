@@ -45,7 +45,8 @@ Claude Code turn into a spool. On macOS a LaunchAgent runs `brain-mcp record` ev
 it indexes the spooled turns and scans `~/.codex/sessions` for Codex sessions. New turns become
 searchable after the next run. The index is a cache: if it is missing, or an upgrade changes its format,
 the next run builds it again from the store, which takes a few minutes for several gigabytes. Until then
-`goldfish_search` says that there is no index yet and still returns notes and wiki pages.
+`goldfish_search` says that there is no index yet and still returns notes and wiki pages. On a Mac, a
+transcript that has not changed for a day shares its disk blocks with the agent's own file until the agent deletes that.
 
 **Notes.** Each note is one file, `<name>.md`. After every write goldfish regenerates two files:
 `MEMORY.md`, a one-line index of the durable notes (types `user`, `feedback`, `project`,

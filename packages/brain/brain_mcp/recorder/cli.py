@@ -27,14 +27,17 @@ def _init() -> dict | None:
     return init_db()
 
 
-# ── record: one tick (drain + scan; the index is updated as they go) ──────────
+# ── record: one tick (drain + scan; the index is updated as they go; then share) ──
 
 def cmd_record(args) -> int:
     built = _init()
     from .drain import drain_tick
     from .scanner import scan_tick
+    from .share import share_tick
 
     out = {"drain": drain_tick(), "scan": scan_tick(only_lane=args.lane)}
+    if shared := share_tick():
+        out["share"] = shared
     print(json.dumps({**({"index": built} if built else {}), **out}, indent=2, default=str))
     return 0
 
