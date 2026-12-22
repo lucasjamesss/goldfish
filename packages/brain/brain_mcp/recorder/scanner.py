@@ -56,6 +56,18 @@ def _lanes() -> list[dict]:
     return [dict(zip(["lane", "agent", "mode", "root_glob"], r)) for r in rows]
 
 
+def _known_sizes(lane: str) -> dict[str, int]:
+    """session -> size at the last visit, for one lane, read in one query.
+
+    visit_origin() opens the database for every file it is given. A tick visits
+    every transcript on disk and nearly all are unchanged, so those opens were
+    most of the tick: 1,702 opens and 37 of 47 s on 2026-12-23."""
+    with read_conn() as c:
+        return dict(c.execute(
+            "SELECT f.session_hint, s.last_size FROM floor.ingest_state s "
+            "JOIN floor.files f USING (file_id) WHERE f.lane = ?", [lane]).fetchall())
+
+
 def scan_tick(only_lane: str | None = None) -> dict:
     """One scanner pass over every enabled lane. Returns a per-lane verdict census.
 
@@ -97,9 +109,14 @@ def scan_tick(only_lane: str | None = None) -> dict:
                 pass
         if skipped_duplicate:
             counts["skipped_duplicate_session"] = skipped_duplicate
+        known = _known_sizes(lane)
         for session, p in by_session.items():
             try:
-                verdict = visit_origin(lane, agent, p, session)
+                # same test, same verdict as visit_origin(), without opening the database
+                if session in known and p.stat().st_size == known[session]:
+                    verdict = "unchanged"
+                else:
+                    verdict = visit_origin(lane, agent, p, session)
             except Exception as e:  # one bad file must not block the lane
                 verdict = "error"
                 counts.setdefault("_last_error", 0)

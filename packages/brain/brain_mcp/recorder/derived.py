@@ -126,6 +126,11 @@ CREATE TABLE IF NOT EXISTS derived.messages AS
 -- when the FTS index was last built and how many rows it covered
 CREATE TABLE IF NOT EXISTS derived.fts_meta (built_at TIMESTAMPTZ NOT NULL, n_rows BIGINT NOT NULL);
 
+-- how far each file's current generation has been turned into messages. The rows still
+-- to do are exactly ingest_state minus this, so a tick parses its own new lines only.
+CREATE TABLE IF NOT EXISTS derived.progress (
+  file_id TEXT PRIMARY KEY, witness_gen SMALLINT NOT NULL, line_no INTEGER NOT NULL);
+
 -- which version of the derivation built derived.messages (see DERIVED_VERSION)
 CREATE TABLE IF NOT EXISTS derived.version (version INTEGER NOT NULL);
 """
@@ -176,20 +181,27 @@ def _slice_bytes() -> int:
 _MAX_PARTS = 200  # line ranges per slice, so one condition never grows huge
 
 
-def _slices(c, since: str | None) -> list[list[tuple]]:
+# floor rows of each file's current generation that are not in derived.messages yet
+_PENDING = ("FROM dialects.v_live v LEFT JOIN derived.progress p "
+            "ON p.file_id = v.file_id AND p.witness_gen = v.witness_gen "
+            "WHERE v.line_no > coalesce(p.line_no, 0)")
+
+
+def _slices(c, since: str | None, pending: bool) -> list[list[tuple]]:
     """Split the live cc/codex floor rows to parse into slices of about
     _slice_bytes() raw bytes. Each slice is a list of (file_id, witness_gen,
     first line, last line) ranges. Pi rows are left out: their model column is a
     window over the whole file, so they are refreshed in one piece."""
-    where, params = "WHERE agent IN ('cc', 'codex')", []
+    source = _PENDING if pending else "FROM dialects.v_live v WHERE true"
+    source, params = source + " AND v.agent IN ('cc', 'codex')", []
     if since is not None:
-        where += " AND captured_at >= CAST(? AS TIMESTAMPTZ)"
+        source += " AND v.captured_at >= CAST(? AS TIMESTAMPTZ)"
         params.append(since)
     rows = c.execute(
         "SELECT slice, file_id, witness_gen, min(line_no), max(line_no) FROM ("
-        "  SELECT file_id, witness_gen, line_no, sum(n_bytes) OVER ("
-        "    ORDER BY file_id, witness_gen, line_no ROWS UNBOUNDED PRECEDING) // ? AS slice"
-        f"  FROM dialects.v_live {where}) "
+        "  SELECT v.file_id, v.witness_gen, v.line_no, sum(v.n_bytes) OVER ("
+        "    ORDER BY v.file_id, v.witness_gen, v.line_no ROWS UNBOUNDED PRECEDING) // ? AS slice"
+        f"  {source}) "
         "GROUP BY slice, file_id, witness_gen ORDER BY slice, file_id, witness_gen",
         [_slice_bytes(), *params]).fetchall()
     slices: list[list[tuple]] = []
@@ -236,18 +248,19 @@ def refresh(rebuild_fts: bool | None = None) -> dict:
         c.execute(DIALECT_SQL)
         full_pass = _migrate(c) or bool(rebuild_fts)
         before = c.execute("SELECT count(*) FROM derived.messages").fetchone()[0]
-        # Incremental: only floor rows captured since the newest message (minus a
-        # 1-day safety margin; the anti-join keeps it idempotent). Without this
-        # every 60s tick re-parsed the whole floor — JSON over every raw line —
-        # which is what made the recorder's RAM and IO scale with total history.
-        # rebuild_fts=True (explicit `--fts`) still does a full pass, and so does
-        # the first refresh of an empty table.
+        # Incremental: only the floor rows past derived.progress. The first refresh
+        # after an upgrade has no progress yet, so it takes a one-day window instead.
+        # rebuild_fts=True (explicit `--fts`) does a full pass, and so does the first
+        # refresh of an empty table. The anti-join keeps every case idempotent.
         # The cutoff is computed first and passed as a constant: as a scalar
         # subquery it was not pushed down through the UNION ALL views. The anti-join
-        # side is cut to the same window, so the dedupe table holds a day of ids.
+        # side is cut to the same window, so the dedupe table stays small.
         cutoff = None
-        if not full_pass:
-            # Kept as text: turning a TIMESTAMPTZ into a Python value needs pytz.
+        pending = not full_pass and c.execute("SELECT count(*) FROM derived.progress").fetchone()[0] > 0
+        # Kept as text: turning a TIMESTAMPTZ into a Python value needs pytz.
+        if pending:
+            cutoff = c.execute(f"SELECT CAST(min(v.captured_at) AS VARCHAR) {_PENDING}").fetchone()[0]
+        elif not full_pass:
             cutoff = c.execute(
                 "SELECT CAST(max(captured_at) - INTERVAL 1 DAY AS VARCHAR) "
                 "FROM derived.messages").fetchone()[0]
@@ -264,9 +277,14 @@ def refresh(rebuild_fts: bool | None = None) -> dict:
             since_args = [cutoff]
         sql = insert.format(m_where=m_where, v_since=v_since, cond="{cond}")
         skipped: list = []
-        for parts in _slices(c, cutoff):
-            _insert_slice(c, sql, since_args, parts, skipped)
-        c.execute(sql.format(cond="v.agent = 'pi'"), [*since_args, *since_args])
+        if not pending or cutoff is not None:  # pending with no cutoff: nothing is new
+            for parts in _slices(c, cutoff, pending):
+                _insert_slice(c, sql, since_args, parts, skipped)
+            c.execute(sql.format(cond="v.agent = 'pi'"), [*since_args, *since_args])
+            c.execute("INSERT OR REPLACE INTO derived.progress "
+                      "SELECT file_id, witness_gen, last_line_no FROM floor.ingest_state s "
+                      "WHERE NOT EXISTS (SELECT 1 FROM derived.progress p WHERE p.file_id = s.file_id "
+                      "AND p.witness_gen = s.witness_gen AND p.line_no = s.last_line_no)")
         if full_pass:
             _mark_current(c)
     # The FTS build gets a fresh connection: after a large pass the first one's

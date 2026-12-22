@@ -373,3 +373,51 @@ class TestSliceSplitting:
         covered = sorted((f, n) for f, _, lo, hi in done for n in range(lo, hi + 1))
         assert covered == [("f", n) for n in range(1, 11) if n != 7] + [("g", 1), ("g", 2)]
         assert skipped == [{"file_id": "f", "witness_gen": 1, "line_no": 7}]
+
+
+class TestTickOnlyTouchesWhatChanged:
+    """A tick over unchanged transcripts must not open the database once per file,
+    and a refresh must parse only rows it has not parsed before."""
+
+    def _tick(self, monkeypatch, projects):
+        from brain_mcp.recorder import scanner
+        monkeypatch.setattr(scanner, "_lanes", lambda: [
+            {"lane": "cc_transcript", "agent": "cc", "mode": "hook", "root_glob": f"{projects}/**/*.jsonl"}])
+        return scanner.scan_tick()
+
+    def test_unchanged_files_do_not_open_the_database(self, home, monkeypatch, tmp_path):
+        import uuid
+        from brain_mcp.recorder import visit
+        projects = tmp_path / "other-projects"
+        projects.mkdir()
+        files = [projects / f"{uuid.uuid4()}.jsonl" for _ in range(5)]
+        for f in files:
+            f.write_text('{"type":"user","message":{"role":"user","content":"hello there"},"timestamp":"2026-01-01T00:00:00Z"}\n')
+        assert self._tick(monkeypatch, projects)["cc_transcript"] == {"first": 5}
+        opened = []
+        real = visit.write_conn
+        monkeypatch.setattr(visit, "write_conn", lambda *a: opened.append(1) or real(*a))
+        assert self._tick(monkeypatch, projects)["cc_transcript"] == {"unchanged": 5}
+        assert opened == []
+        with files[0].open("a") as fh:
+            fh.write('{"type":"user","message":{"role":"user","content":"one more"},"timestamp":"2026-01-01T00:01:00Z"}\n')
+        assert self._tick(monkeypatch, projects)["cc_transcript"] == {"unchanged": 4, "append": 1}
+
+    def test_refresh_takes_late_rows_of_any_age(self, home):
+        """Rows captured days before the newest message (a delayed spool file) were outside
+        the old one-day window and never became messages."""
+        from brain_mcp.recorder import derived
+        from brain_mcp.recorder.visit import ingest_chunk
+
+        def add(session, captured, line_no=0, offset=0):
+            line = ('{"type":"user","message":{"role":"user","content":"from %s %d"}}\n' % (session, line_no)).encode()
+            ingest_chunk(lane="cc_transcript", agent="cc", session=session, origin_path="x", chunk=line, gen=1,
+                         base_offset=offset, base_line_no=line_no, captured_at=captured, source="scan")
+            return offset + len(line)
+
+        end = add("new", "2026-12-20T00:00:00+00:00")
+        assert derived.refresh(rebuild_fts=False)["new_messages"] == 1
+        add("old", "2026-12-01T00:00:00+00:00")
+        add("new", "2026-12-20T00:01:00+00:00", 1, end)
+        assert derived.refresh(rebuild_fts=False)["new_messages"] == 2
+        assert derived.refresh(rebuild_fts=False)["new_messages"] == 0
