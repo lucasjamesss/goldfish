@@ -163,10 +163,16 @@ class MemoryStore:
     def _slug_path(self, name: str) -> Path:
         return self.root / f"{check_name(name)}.md"
 
+    @staticmethod
+    def _holds_a_note(path: Path) -> bool:
+        """A note starts with frontmatter; a generated index does not. A group never overwrites a note of the same name."""
+        return path.exists() and path.read_text().startswith("---")
+
     def groups(self) -> dict:
         try:
             groups = json.loads((self.root / GROUPS_FILE).read_text())
-            return {key: g for key, g in groups.items() if g["label"] and re.compile(g["match"]) and check_name(f"index-{key}")}
+            return {key: g for key, g in groups.items() if g["label"] and re.compile(g["match"])
+                    and not self._holds_a_note(self._slug_path(f"index-{key}"))}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
             return {}  # a missing or broken groups file gives the flat index
 

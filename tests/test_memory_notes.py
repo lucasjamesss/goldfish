@@ -141,3 +141,10 @@ def test_grouped_topics_leave_one_pointer_in_the_main_index(tmp_path):
 def test_a_broken_groups_file_gives_the_flat_index(tmp_path, groups):
     _grouped_store(tmp_path, groups)
     assert "No filler copy" in (tmp_path / "MEMORY.md").read_text()
+
+
+def test_a_group_never_overwrites_a_note_of_the_same_name(tmp_path):
+    MemoryStore(tmp_path).write(Note(name="index-shop", description="Kept", type="project", body="mine"))
+    store = _grouped_store(tmp_path, '{"shop": {"label": "the shop", "match": "^shop"}}')
+    assert store.read("index-shop").body.strip() == "mine"
+    assert "No filler copy" in (tmp_path / "MEMORY.md").read_text()
