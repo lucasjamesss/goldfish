@@ -14,8 +14,8 @@ behind one MCP server. The MIT license in [LICENSE](LICENSE) covers goldfish's o
 - Used for: recording Claude Code and Codex transcripts, and the cited search behind
   `goldfish_search`, `goldfish_reflect` and the `brain` part of `goldfish_status`. goldfish
   installs it as a Python dependency from this folder.
-- Local changes, all in `brain_mcp/recorder/` and its tests (`git log -- packages/brain` lists
-  every one):
+- Local changes (`git log -- packages/brain` lists every one):
+  - only the recorder is kept: the v1 importers, their settings, and the upstream launch material and docs are left out;
   - the DuckDB store is replaced by one SQLite file with an FTS5 index (`store.py`), which the
     recorder updates message by message and searches read without waiting;
   - `messages.py` decides what search sees: harness text and copies of other sessions' tool calls

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "brain-mcp"
 version = "2.0.0b3"
-description = "Transportable AI memory — MCP server for the Bob protocol. Local-only, no cloud, no embeddings."
+description = "The recorder for your AI conversations: capture, keep and cite. Local-only."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -41,7 +41,3 @@ Repository = "https://github.com/mordechaipotash/brain-mcp"
 
 [tool.setuptools.packages.find]
 include = ["brain_mcp*"]
-
-[tool.setuptools.package-data]
-"brain_mcp.dashboard" = ["templates/**/*.html", "static/**/*"]
-"brain_mcp" = ["_prompts/*.txt"]
