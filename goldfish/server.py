@@ -25,12 +25,16 @@ know" without deciding up front which tier holds the answer.
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.stdio import stdio_server
 
 from . import config
 from . import context_bridge
@@ -518,16 +522,53 @@ WRITE_TOOLS = ("goldfish_remember", "goldfish_save_chat", "goldfish_wiki_write",
 
 def apply_read_only() -> None:
     """Drop the write tools when GOLDFISH_READ_ONLY=1 (e.g. for a chat app that should only read)."""
-    import os
-
     if os.environ.get("GOLDFISH_READ_ONLY", "").strip().lower() in ("1", "true", "yes"):
         for name in WRITE_TOOLS:
             mcp.remove_tool(name)
 
 
-def main() -> None:
+async def serve_socket(path: Path) -> None:
+    """One process for every client on this machine: each connection is its own MCP session,
+    in the same newline-delimited JSON as stdio, so `nc -U <path>` is a complete client-side
+    server command. The socket is a file only this user can open; nothing listens on a network."""
+
+    class Out:
+        def __init__(self, writer: asyncio.StreamWriter):
+            self.writer = writer
+
+        async def write(self, text: str) -> None:
+            self.writer.write(text.encode())
+
+        async def flush(self) -> None:
+            await self.writer.drain()
+
+    async def session(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        low = mcp._lowlevel_server
+        try:
+            async with stdio_server(reader, Out(writer)) as (read, write):
+                await low.run(read, write, low.create_initialization_options())
+        except* (ConnectionError, BrokenPipeError):
+            pass  # the client went away
+        finally:
+            writer.close()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    old = os.umask(0o177)
+    try:
+        listener = await asyncio.start_unix_server(session, path, limit=64 * 1024 * 1024)
+    finally:
+        os.umask(old)
+    async with listener:
+        await listener.serve_forever()
+
+
+def main(socket: str | None = None) -> None:
     apply_read_only()
-    mcp.run()
+    if socket:
+        asyncio.run(serve_socket(Path(socket).expanduser()))
+    else:
+        mcp.run()
 
 
 if __name__ == "__main__":

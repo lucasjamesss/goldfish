@@ -186,6 +186,19 @@ The recorder job also scans Codex sessions, so `goldfish_search` covers them onc
 installed. `uv run --directory packages/brain brain-mcp install codex` installs the job without
 the Claude Code hooks.
 
+### One server for many sessions
+
+Every session starts its own goldfish (about 60 MB each, uv included). If you keep many sessions open, run one shared
+server and point the clients at it:
+
+```bash
+uv run goldfish serve --socket ~/.goldfish/goldfish.sock    # keep this running, for example as a LaunchAgent
+```
+
+and use `<install folder>/goldfish/connect.sh` as the server command. It joins the shared server (about 2 MB per
+session) and starts a goldfish of its own when none is running. The socket is a file that only your user can
+open; goldfish does not listen on a network.
+
 ### Other MCP clients
 
 Any client that can start a stdio server can run goldfish. Use the absolute path to uv, because

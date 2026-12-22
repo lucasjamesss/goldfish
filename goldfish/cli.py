@@ -11,7 +11,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="goldfish", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("serve", help="run the goldfish MCP server (stdio)")
+    serve_p = sub.add_parser("serve", help="run the goldfish MCP server (stdio)")
+    serve_p.add_argument("--socket", metavar="PATH",
+                         help="serve every client of this user from one process, over a Unix socket (see connect.sh)")
     sub.add_parser("status", help="print health across all memory tiers")
 
     from memory_notes.store import MEMORY_TYPES
@@ -60,7 +62,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "serve":
         from .server import main as serve_main
-        serve_main()
+        serve_main(args.socket)
         return
 
     if args.command == "status":
