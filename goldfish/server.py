@@ -533,23 +533,26 @@ async def serve_socket(path: Path) -> None:
             writer.close()
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_socket():
-        try:
-            _, probe = await asyncio.open_unix_connection(path)
-        except OSError:
-            path.unlink()  # left behind by a server that has stopped
-        else:
-            probe.close()
-            raise SystemExit(f"goldfish already serves {path}")
-    elif path.exists():
+    if path.exists() and not path.is_socket():
         raise SystemExit(f"{path} exists and is not a socket")
+    import fcntl  # not on Windows, which has no use for this function
+
+    # The lock lives as long as the process, so of several started at once one serves, and a socket
+    # file found by the one that holds it was left behind by a server that has stopped.
+    lock = open(f"{path}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(f"goldfish already serves {path}") from None
+    path.unlink(missing_ok=True)
     old = os.umask(0o177)
     try:
         listener = await asyncio.start_unix_server(session, path, limit=64 * 1024 * 1024)
     finally:
         os.umask(old)
-    async with listener:
-        await listener.serve_forever()
+    with lock:
+        async with listener:
+            await listener.serve_forever()
 
 
 def main(socket: str | None = None) -> None:

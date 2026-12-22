@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -57,3 +62,31 @@ def test_a_file_that_is_not_a_socket_is_left_alone(server, tmp_path):
     with pytest.raises(SystemExit, match="not a socket"):
         asyncio.run(server.serve_socket(notes))
     assert notes.read_text() == "mine"
+
+
+def _pids(command: str) -> list[int]:
+    return [int(p) for p in subprocess.run(["pgrep", "-f", command], text=True, stdout=subprocess.PIPE).stdout.split()]
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not Path(sys.prefix, "bin", "goldfish").exists(), reason="needs the installed command")
+def test_the_first_client_starts_the_server_and_the_next_ones_join_it(tmp_path):
+    script = Path(__file__).parents[1] / "goldfish" / "connect.sh"
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        env = {**os.environ, "HOME": d, "GOLDFISH_SOCKET": f"{d}/g.sock"}
+        clients = [subprocess.Popen(["sh", str(script)], env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                   for _ in range(3)]
+        try:
+            for c in clients:
+                c.stdin.write(json.dumps(INITIALIZE) + "\n")
+                c.stdin.flush()
+            for c in clients:
+                assert json.loads(c.stdout.readline())["result"]["serverInfo"]["name"] == "goldfish"
+            deadline = time.monotonic() + 10
+            while len(_pids(f"serve --socket {d}/g.sock")) != 1:  # the ones that came too late are leaving
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+        finally:
+            for c in clients:
+                c.kill()
+            for pid in _pids(f"serve --socket {d}/g.sock"):
+                os.kill(pid, signal.SIGTERM)
