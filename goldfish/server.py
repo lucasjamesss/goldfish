@@ -5,6 +5,7 @@
   goldfish_wiki_lint  -> wiki (health check plus the queue of notes/sessions to ingest)
 
   goldfish_search    -> brain (full transcript history, cited file+line+sha256)
+  goldfish_read      -> brain (a cited message in full, with its neighbours)
   goldfish_context   -> brain (newest sessions: opening ask + latest reply)
   goldfish_remember  -> memory_notes (write a curated, durable note)
   goldfish_recall    -> memory_notes (read/search curated notes)
@@ -128,67 +129,52 @@ _wiki = WikiStore(config.wiki_home())
 def goldfish_search(query: str, agent: Optional[str] = None, limit: int = 10) -> dict[str, Any]:
     """Search full AI conversation history (Claude Code, Codex, etc.) via brain-mcp.
 
-    Every result is a citation (file, line span, sha256) verifiable with the
-    underlying brain-mcp toolset — never a synthesized/paraphrased claim.
+    Every hit is a passage of a real message with its citation (file under ~/.brain, line,
+    sha256 of that line) — never a synthesized/paraphrased claim. goldfish_read(file, line)
+    gives the whole message and the ones around it.
 
     Also matches saved notes (including goldfish_save_chat summaries) under
     "notes" — the only history available to chat apps that keep no transcripts.
     """
-    try:
-        brain_api = _brain_api()
-        # Over-fetch, then let recency break near-ties: a week-old decision should
-        # outrank month-old chatter that happens to share more keywords.
-        result = brain_api.search(query, agent=agent, limit=min(limit * 3, 60))
-        _rerank_by_recency(result, limit)
-    except Exception as e:  # noqa: BLE001 - no brain data must not hide note matches
-        result = {"error": f"transcript search unavailable: {e}"}
-    notes = _search_notes(query, min(limit, 5))
-    pages = _wiki.search(query, limit=3)
-    if pages:
-        result = {"wiki": pages,
-                  "wiki_first": "compiled wiki pages match: open them with goldfish_wiki(page=...) before reading raw hits",
-                  **result}
-    if not notes:
-        return result
+    out: dict[str, Any] = {}
     # Curated notes are hand-picked and current; raw transcript is evidence. Notes go first.
-    return {"notes_first": "curated notes below are the current record; transcript hits are supporting evidence",
-            "notes": notes, **result}
+    if notes := _search_notes(query, min(limit, 3)):
+        out["notes_first"] = ("curated notes are the current record, transcript hits are supporting evidence; "
+                              "whole note: goldfish_recall(name)")
+        out["notes"] = notes
+    if pages := _wiki.search(query, limit=3):
+        out["wiki_first"] = "compiled pages match: open them with goldfish_wiki(page=...) before reading raw hits"
+        out["wiki"] = pages
+    try:
+        found = _brain_api().search(query, agent=agent, limit=limit, chars=EXCERPT_CHARS)
+    except Exception as e:  # noqa: BLE001 - no brain data must not hide note matches
+        return {**out, "error": f"transcript search unavailable: {e}"}
+    if found["abstained"]:
+        return {**out, **{k: found[k] for k in ("abstained", "reason", "coverage", "hint", "hits")}}
+    cov = found["coverage"]
+    out["searched"] = f"{cov['rows']} messages, {cov['time_range'][0][:10]} to {cov['time_range'][1][:10]}"
+    if found["unmeasured"]:
+        out["unmeasured"] = found["unmeasured"]
+    out["hits"] = [{"excerpt": h["excerpt"], "file": h["citation"]["file"], "line": h["citation"]["lines"][0],
+                    "sha256": h["citation"]["sha256"], "by": f"{h['citation']['agent']} {h['citation']['role']}",
+                    "ts": h["citation"]["ts"]} for h in found["hits"]]
+    return {"abstained": False, **out}
 
 
-RECENCY_HALF_LIFE_DAYS = 21
+EXCERPT_CHARS = 420
 
 
-def _rerank_by_recency(result: dict[str, Any], limit: int) -> None:
-    hits = result.get("hits")
-    if not isinstance(hits, list) or not hits:
-        return
-    now = datetime.now(timezone.utc)
-
-    def adjusted(h: dict[str, Any]) -> float:
-        rank = float(h.get("rank") or 0)
-        try:
-            ts = datetime.fromisoformat(str(h["citation"]["ts"]).replace(" ", "T"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            age = max((now - ts).total_seconds() / 86400, 0)
-        except Exception:  # noqa: BLE001 - undated hit keeps its plain rank, halved
-            return rank * 0.5
-        # Keyword rank still counts for half; the other half decays with age.
-        return rank * (0.5 + 0.5 * 0.5 ** (age / RECENCY_HALF_LIFE_DAYS))
-
-    for h in hits:
-        h["recency_rank"] = round(adjusted(h), 3)
-    hits.sort(key=lambda h: h["recency_rank"], reverse=True)
-    result["hits"] = hits[:limit]
-    if result.get("ranker"):
-        result["ranker"] = f"{result['ranker']} + recency (half-life {RECENCY_HALF_LIFE_DAYS}d)"
+@mcp.tool(title="Read a cited message in full, with its neighbours", annotations={"readOnlyHint": True})
+def goldfish_read(file: str, line: int, around: int = 1, max_chars: int = 6000) -> dict[str, Any]:
+    """The message behind a goldfish_search hit (its `file` and `line`) and the `around`
+    messages before and after it in that session. Each is cut at `max_chars`."""
+    return _brain_api().read_messages(file, line, around=around, chars=max_chars)
 
 
 def _brain_api():
     """brain's API, or RuntimeError when there's no transcript DB to read.
 
-    Chat-app-only installs (Claude Desktop) never create the DB, and brain's
-    read path waits up to 90s on a missing file as if it were locked.
+    Chat-app-only installs (Claude Desktop) never create the DB.
     """
     try:
         from brain_mcp.recorder import api as brain_api
@@ -196,7 +182,8 @@ def _brain_api():
     except ImportError:
         raise RuntimeError("brain-mcp not installed — see packages/brain in the goldfish repo") from None
     if not db_path().exists():
-        raise RuntimeError("no transcript history on this machine (only Claude Code / Codex sessions are recorded)")
+        raise RuntimeError("no transcript index on this machine (only Claude Code / Codex sessions are recorded; "
+                           "after an install or upgrade the recorder's first tick builds it in a few minutes)")
     return brain_api
 
 
@@ -222,7 +209,28 @@ def _search_notes(query: str, limit: int) -> list[dict[str, Any]]:
     scored.sort(key=lambda t: (t[0], t[1], _neg_date(t[2].updated)))
     return [{"name": n.name, "type": n.type, "description": n.description, "updated": n.updated,
              **({"superseded_by": n.superseded_by} if n.superseded_by else {}),
-             "body": n.body} for _, _, n in scored[:limit]]
+             "excerpt": _best_passage(n.body, words)} for _, _, n in scored[:limit]]
+
+
+def _best_passage(body: str, words: list[str], chars: int = 500) -> str:
+    """The run of whole lines, about `chars` long, that holds most of the words."""
+    if len(body) <= chars:
+        return body
+    lines = [x for x in body.splitlines() if x.strip()]
+    best, passage = -1, ""
+    for i in range(len(lines)):
+        run = lines[i]
+        for more in lines[i + 1:]:
+            if len(run) + len(more) >= chars:
+                break
+            run += "\n" + more
+        found = sum(w in run.lower() for w in words)
+        if found > best:
+            best, passage = found, run
+    if len(passage) > chars:  # one long line: start near its first match
+        at = min((i for w in words if (i := passage.lower().find(w)) >= 0), default=0)
+        passage = passage[max(0, at - 80):][:chars]
+    return passage + " …"
 
 
 _NOTE_STOP = frozenset("the and for with that this what when where which who how was were are did does has have "

@@ -7,7 +7,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 EXPECTED_TOOLS = {
     "goldfish_search", "goldfish_context", "goldfish_remember", "goldfish_save_chat",
-    "goldfish_recall", "goldfish_reflect", "goldfish_persona", "goldfish_status",
+    "goldfish_read", "goldfish_recall", "goldfish_reflect", "goldfish_persona", "goldfish_status",
     "goldfish_wiki", "goldfish_wiki_write", "goldfish_wiki_lint",
 }
 
@@ -44,7 +44,7 @@ def test_saved_chat_is_searchable_but_not_indexed(server):
 
 
 def test_reflect_without_transcripts(server):
-    assert "no transcript history" in server.goldfish_reflect()["error"]
+    assert "no transcript index" in server.goldfish_reflect()["error"]
 
 
 def test_persona(server):

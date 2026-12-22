@@ -6,6 +6,7 @@ BRAIN_HOME, then reads it back through goldfish's tools.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from pathlib import Path
 
@@ -17,20 +18,19 @@ SESSION = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
 @pytest.fixture
 def recorded(server, tmp_path):
-    from brain_mcp.recorder import derived, floor_db, paths
+    from brain_mcp.recorder import paths, store
     from brain_mcp.recorder.scanner import scan_tick
 
     origin = tmp_path / "projects" / "-Users-test"
     origin.mkdir(parents=True)
     shutil.copy(FIXTURE, origin / f"{SESSION}.jsonl")
     paths.ensure_layout(["cc_transcript"])
-    floor_db.init_db()
-    with floor_db.write_conn() as c:
-        c.execute("UPDATE floor.lanes SET root_glob = ? WHERE lane = 'cc_transcript'", [str(origin / "**/*.jsonl")])
+    store.init_db()
+    with store.write_conn() as c:
+        c.execute("UPDATE lanes SET root_glob = ? WHERE lane = 'cc_transcript'", [str(origin / "**/*.jsonl")])
         # The other lanes point at real home folders (~/.codex, ~/.pi); keep the test hermetic.
-        c.execute("UPDATE floor.lanes SET enabled = false WHERE lane <> 'cc_transcript'")
+        c.execute("UPDATE lanes SET enabled = 0 WHERE lane <> 'cc_transcript'")
     scan_tick(only_lane="cc_transcript")
-    derived.refresh()
     return server
 
 
@@ -39,9 +39,16 @@ def test_search_returns_cited_hits(recorded):
     assert result["abstained"] is False
     hit = result["hits"][0]
     assert "gather" in hit["excerpt"]
-    citation = hit["citation"]
-    assert citation["file"] == f"lake/cc_transcript/{SESSION}.jsonl"
-    assert len(citation["sha256"]) == 64
+    assert hit["file"] == f"lake/cc_transcript/{SESSION}.jsonl" and hit["by"].startswith("claude-code ")
+    line = FIXTURE.read_bytes().splitlines(keepends=True)[hit["line"] - 1]
+    assert hit["sha256"] == hashlib.sha256(line).hexdigest()
+
+
+def test_read_returns_the_cited_message_in_full(recorded):
+    hit = recorded.goldfish_search("asyncio gather")["hits"][0]
+    messages = recorded.goldfish_read(hit["file"], hit["line"], around=1)["messages"]
+    assert next(m for m in messages if m["line"] == hit["line"])["ts"] == hit["ts"]
+    assert len(messages) > 1
 
 
 def test_search_abstains_when_nothing_matches(recorded):

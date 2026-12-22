@@ -35,7 +35,7 @@ behind one server, so the agent has one place to ask and you have one thing to i
 
 | Tier | Where the data lives | Tools |
 |---|---|---|
-| Transcript history | [brain-mcp](https://github.com/mordechaipotash/brain-mcp), vendored in `packages/brain`. It copies session files byte for byte into an append-only store under `~/.brain` and indexes them in DuckDB for full-text (BM25) search. | `goldfish_search`, `goldfish_reflect` |
+| Transcript history | [brain-mcp](https://github.com/mordechaipotash/brain-mcp), vendored in `packages/brain`. It copies session files byte for byte into an append-only store under `~/.brain` and indexes what people and agents wrote in one SQLite file for full-text (BM25) search. | `goldfish_search`, `goldfish_read`, `goldfish_reflect` |
 | Recent sessions | brain-mcp's message table: the newest sessions, each with its opening ask and latest reply, so it is never staler than the last recorder run. An old [claude-mem](https://github.com/thedotmack/claude-mem) SQLite database, if present, is opened read-only and appended as a labelled archive. | `goldfish_context` |
 | Notes | Markdown files with frontmatter in `~/.goldfish/memory`, written by goldfish. | `goldfish_remember`, `goldfish_recall`, `goldfish_save_chat`, `goldfish_persona` |
 | Wiki | Interlinked markdown pages in `~/.goldfish/wiki`, written by the agent from the tiers above; goldfish keeps the index, the log, sources and backlinks. See [The wiki](#the-wiki). | `goldfish_wiki`, `goldfish_wiki_write`, `goldfish_wiki_lint` |
@@ -43,7 +43,9 @@ behind one server, so the agent has one place to ask and you have one thing to i
 **Capture.** brain-mcp adds Stop and SessionEnd hooks to `~/.claude/settings.json` that copy each
 Claude Code turn into a spool. On macOS a LaunchAgent runs `brain-mcp record` every 60 seconds:
 it indexes the spooled turns and scans `~/.codex/sessions` for Codex sessions. New turns become
-searchable after the next run.
+searchable after the next run. The index is a cache: if it is missing, or an upgrade changes its format,
+the next run builds it again from the store, which takes a few minutes for several gigabytes. Until then
+`goldfish_search` says that there is no index yet and still returns notes and wiki pages.
 
 **Notes.** Each note is one file, `<name>.md`. After every write goldfish regenerates two files:
 `MEMORY.md`, a one-line index of the durable notes (types `user`, `feedback`, `project`,
@@ -54,7 +56,8 @@ searchable after the next run.
 
 | Tool | What it does |
 |---|---|
-| `goldfish_search(query, agent?, limit?)` | Full-text search over recorded transcripts. Every hit carries a citation (file, line span, sha256) that can be checked against the source; no match returns an explicit abstention. Hits are over-fetched and re-ranked so recent sessions win near-ties (21-day half-life). Up to five matching notes come back under `notes`, best match first, superseded notes last. |
+| `goldfish_search(query, agent?, limit?)` | Full-text search over recorded transcripts. Every hit is the passage that matches, with a citation (file, line, sha256 of the line) that can be checked against the source; no match returns an explicit abstention. The best 100 matches are ranked again by how many of the words they hold, how close together, how recent they are and who wrote them, and near copies of a better hit are left out. Up to three matching notes come back under `notes`, best match first, superseded notes last. |
+| `goldfish_read(file, line, around?, max_chars?)` | The whole message behind a hit and the messages around it. |
 | `goldfish_context(limit?)` | Newest Claude Code and Codex sessions from the recorder, each with its opening ask and latest reply. Old claude-mem summaries, if that database exists, are appended as an archive. |
 | `goldfish_remember(name, description, type, content, supersedes?)` | Write or replace a note. `type` is one of `user`, `feedback`, `project`, `reference`, `insight`, `chat`. The name must be a plain file name: no slashes, no leading dot. `supersedes` lists older notes this one replaces: they stay on disk and searchable but leave `MEMORY.md`, and reading one points to its replacement. |
 | `goldfish_recall(name?, query?, type?)` | Read one note, search notes by text, or list them, optionally by type. |
