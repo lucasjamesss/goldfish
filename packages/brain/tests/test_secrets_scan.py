@@ -19,10 +19,10 @@ AWS_DOCS_EXAMPLE = "AKIAIOSFODNN7EXAMPLE"
 @pytest.fixture()
 def floor(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_HOME", str(tmp_path / "bh"))
-    from brain_mcp.recorder import floor_db, paths
+    from brain_mcp.recorder import paths, store
 
     paths.ensure_layout(["cc_transcript"])
-    floor_db.init_db()
+    store.init_db()
     lake = paths.lake_dir("cc_transcript")
     lake.mkdir(parents=True, exist_ok=True)
     return lake

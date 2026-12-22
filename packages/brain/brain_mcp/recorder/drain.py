@@ -9,7 +9,7 @@ Filename contract (the proven one, full session id — never truncated):
     <session>.jsonl                                              final whole snapshot
 Dot-prefixed files are invisible (atomic tmp+rename writers).
 
-Reconciliation with the scanner (shared floor.ingest_state, keyed by session):
+Reconciliation with the scanner (shared state in the index, keyed by session):
   - delta extends exactly (from == last_line_no)  -> apply
   - delta is entirely known (through <= last)     -> discard (already ingested)
   - delta has a gap (from > last)                 -> DEFER: leave in spool; the
@@ -25,7 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .paths import spool_dir
-from .visit import get_state, ingest_chunk, split_complete_lines
+from .store import get_state
+from .visit import ingest_chunk, split_complete_lines
 
 _UUID = r"[0-9a-fA-F-]{36}"
 TURN_DELTA_RE = re.compile(rf"^(?P<session>{_UUID})\.turn-(?P<frm>\d+)-(?P<through>\d+)\.jsonl$")
@@ -66,9 +67,9 @@ def drain_tick(lane: str = "cc_transcript") -> dict:
 
         session = (m or snap).group("session")
         state = get_state(lane, session)
-        last_ln = state["last_line_no"] if state else 0
-        last_off = state["last_offset"] if state else 0
-        gen = state["witness_gen"] if state else 1
+        last_ln = state["line_no"] if state else 0
+        last_off = state["offset"] if state else 0
+        gen = state["gen"] if state else 1
         origin_path = f"spool://{lane}/{session}"  # hook lane provenance; scanner upgrades it
 
         raw = p.read_bytes()

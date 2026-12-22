@@ -7,7 +7,7 @@
   manifest/manifest.jsonl   append-only, versioned lines ({"v":1,...})
   offsets/<lane>/<session>  line-count + prefix-fingerprint (rewrite detection)
   health/              side-effect heartbeats (mtimes are the signal, never self-report)
-  brain.duckdb         CACHE — fully re-derivable from lake/ + manifest/
+  index-v<N>.sqlite    CACHE — fully re-derivable from lake/ + manifest/
 """
 
 from __future__ import annotations
@@ -40,8 +40,13 @@ def health_dir() -> Path:
     return brain_home() / "health"
 
 
+# Bump when store.SCHEMA or messages.py changes what the index holds. The version is in the
+# file name, so a new one is built beside the old one while searches still use that.
+INDEX_VERSION = 1
+
+
 def db_path() -> Path:
-    return brain_home() / "brain.duckdb"
+    return brain_home() / f"index-v{INDEX_VERSION}.sqlite"
 
 
 def lake_file(lane: str, session: str, gen: int = 1) -> Path:

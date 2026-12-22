@@ -16,14 +16,14 @@ behind one MCP server. The MIT license in [LICENSE](LICENSE) covers goldfish's o
   installs it as a Python dependency from this folder.
 - Local changes, all in `brain_mcp/recorder/` and its tests (`git log -- packages/brain` lists
   every one):
-  - read-only opens retry for up to 90 seconds while the recorder holds DuckDB's write lock;
-  - the recorder caps DuckDB's memory, stops duplicate-session generations piling up, and
-    refreshes derived messages incrementally;
-  - value-level secret redaction, a debounced full-text index, subagent and workflow-subagent
-    capture, and session digests for `goldfish_context`;
-  - Codex and pi messages reach `derived.messages` (upstream's union left their id and text
-    columns unnamed, so they were dropped), each raw line is parsed once, and refreshes run in
-    memory-bounded slices.
+  - the DuckDB store is replaced by one SQLite file with an FTS5 index (`store.py`), which the
+    recorder updates message by message and searches read without waiting;
+  - `messages.py` decides what search sees: harness text and copies of other sessions' tool calls
+    stay in the lake and out of the index;
+  - hits are ranked again by the words they hold, how close together, and age, and near copies are dropped;
+  - duplicate session files no longer pile up generations, a tick opens the index only for
+    transcripts that changed, and Claude Code subagents are captured;
+  - value-level secret redaction, and session digests for `goldfish_context`.
 
 ## packages/claude-mem: claude-mem
 

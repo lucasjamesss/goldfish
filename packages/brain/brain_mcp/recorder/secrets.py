@@ -20,7 +20,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .paths import brain_home, lake_dir
-from .floor_db import read_conn
+from .store import read_conn
 
 # shape -> (compiled pattern, human name)
 # Fixed-length shapes are anchored on both sides: without the lookarounds every
@@ -92,7 +92,7 @@ def scan(lanes: list[str] | None = None, include_origin: bool = False) -> dict:
     home = brain_home()
     targets: list[Path] = []
     with read_conn() as c:
-        known = [r[0] for r in c.execute("SELECT lane FROM floor.lanes").fetchall()]
+        known = [r[0] for r in c.execute("SELECT lane FROM lanes").fetchall()]
     for lane in lanes or known:
         d = lake_dir(lane)
         if d.exists():

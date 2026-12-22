@@ -10,7 +10,7 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [{name = "Mordechai Potash"}]
-keywords = ["mcp", "ai-memory", "bob", "duckdb", "local-first", "claude", "chatgpt", "cursor", "codex"]
+keywords = ["mcp", "ai-memory", "bob", "local-first", "claude", "chatgpt", "cursor", "codex"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -24,13 +24,10 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2,<3",
-    "duckdb>=1.0",
 ]
 
 # v1.0 drops the heavy v0.x deps (lancedb, pandas, pyarrow, fastembed, anthropic,
-# fastapi, jinja2, etc.) in favor of a thin server that reads Bob protocol
-# parquets via duckdb. The legacy entry points + cli stay in the wheel for
-# v0.x-compatible imports but are no longer the install default.
+# fastapi, jinja2, etc.) in favor of a thin server.
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "build", "twine"]
 

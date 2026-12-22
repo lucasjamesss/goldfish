@@ -37,7 +37,7 @@ Or as a Claude Code plugin (hooks + server in one step):
   snapshot); Codex and Pi via a 60-second poll-scan. One spool, one floor.
 - **Keeps the bytes.** The floor is `~/.brain/lake/<lane>/<session>.jsonl` — append-only,
   byte-identical to the original, with an append-only sha256 manifest. Nothing is parsed
-  and discarded; the DuckDB index is a cache, fully re-derivable from the lake.
+  and discarded; the SQLite index is a cache, fully re-derivable from the lake.
 - **Cites or abstains.** Every search hit carries `{file, line span, sha256}` — checkable
   by anyone with `sed -n 'A,Bp' file | shasum -a 256`, no database required. Zero hits
   return an explicit abstention naming the lanes and dates actually searched.
@@ -91,7 +91,7 @@ it does NOT mean "it never happened". Never fill an abstention with your own gue
   manifest/manifest.jsonl       one versioned line per chunk: byte range, line range, sha256
   offsets/<lane>/<session>      hook fast-path line counters
   health/*.last_run             side-effect heartbeats (mtimes are the proof, never a report)
-  brain.duckdb                  the index — a cache, re-derivable from lake/ + manifest/
+  index-v1.sqlite               the index — a cache, re-derivable from lake/ + manifest/
 ```
 
 Where your agents keep their transcripts: Claude Code `~/.claude/projects/**/*.jsonl`

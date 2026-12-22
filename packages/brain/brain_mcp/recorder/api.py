@@ -16,13 +16,13 @@ from __future__ import annotations
 import glob as _glob
 import hashlib
 import shutil
-import subprocess
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 
-from . import derived
-from .floor_db import read_conn
-from .paths import brain_home, lake_dir, lake_file, manifest_path, spool_dir
+from . import store
+from .paths import brain_home, lake_file, manifest_path, spool_dir
+from .store import read_conn
 
 
 def _now() -> str:
@@ -35,54 +35,52 @@ def _envelope(instrument: str, unmeasured: list[str] | None = None) -> dict:
 
 def _lanes() -> list[dict]:
     with read_conn() as c:
-        rows = c.execute("SELECT lane, agent, mode, root_glob, enabled FROM floor.lanes").fetchall()
+        rows = c.execute("SELECT lane, agent, mode, root_glob, enabled FROM lanes").fetchall()
     return [dict(zip(["lane", "agent", "mode", "root_glob", "enabled"], r)) for r in rows]
 
 
-_AGENT_LANE = {"claude-code": "cc_transcript", "claude-code-subagent": "cc_transcript",
-               "codex": "codex_rollout", "pi": "pi_session"}
+def _local(ts: str | None) -> str | None:
+    """Stored times are UTC; people read dates in their own zone."""
+    return datetime.fromisoformat(ts).astimezone().isoformat(" ", "seconds") if ts else None
 
 
-def _lake_rel(agent: str, session: str, gen: int) -> str:
-    lane = _AGENT_LANE.get(agent, agent)
-    name = f"{session}.jsonl" if gen == 1 else f"{session}.g{gen}.jsonl"
-    return f"lake/{lane}/{name}"
+def _lake_rel(m: dict) -> str:
+    return str(lake_file(m["lane"], m["session_id"], m["gen"]).relative_to(brain_home()))
 
 
-def _span(path: Path, a: int, b: int) -> bytes:
-    lines = path.read_bytes().splitlines(keepends=True)
-    return b"".join(lines[a - 1:b])
-
-
-def _citation(row: dict) -> dict:
-    if not row.get("witness_gen"):  # v1-migrated rows carry no floor backing
-        return {"v1_derived": True, "note": "derived from v1 parquet — raw bytes not held",
-                "agent": row["agent"], "session_id": row["session_id"],
-                "ts": str(row["event_time"]) if row["event_time"] else None, "role": row["role"]}
-    rel = _lake_rel(row["agent"], row["session_id"], row["witness_gen"])
-    p = brain_home() / rel
-    a = b = row["line_no"]
-    sha = hashlib.sha256(_span(p, a, b)).hexdigest() if p.exists() else None
-    return {
-        "file": rel, "lines": [a, b], "sha256": sha,
-        "agent": row["agent"], "session_id": row["session_id"],
-        "ts": str(row["event_time"]) if row["event_time"] else None, "role": row["role"],
-    }
+def _citation(m: dict) -> dict:
+    """Where a message is in the lake, and the sha256 of that line: `sed -n Np file | shasum -a 256`."""
+    rel, n, sha = _lake_rel(m), m["line_no"], None
+    if (brain_home() / rel).exists():
+        with open(brain_home() / rel, "rb") as f:
+            line = next(islice(f, n - 1, n), None)
+        sha = hashlib.sha256(line).hexdigest() if line else None
+    return {"file": rel, "lines": [n, n], "sha256": sha, "agent": m["agent"], "session_id": m["session_id"],
+            "ts": _local(m["event_time"]), "role": m["role"]}
 
 
 def _coverage() -> dict:
     with read_conn() as c:
-        rows = c.execute(
-            "SELECT agent, count(*), CAST(min(event_time) AS VARCHAR), CAST(max(event_time) AS VARCHAR) "
-            "FROM derived.messages GROUP BY agent"
-        ).fetchall()
-        total = c.execute("SELECT count(*) FROM derived.messages").fetchone()[0]
-    return {
-        "lanes_searched": [r[0] for r in rows],
-        "time_range": [str(min((r[2] for r in rows if r[2]), default=None)),
-                       str(max((r[3] for r in rows if r[3]), default=None))] if rows else None,
-        "rows": total,
-    }
+        rows = c.execute("SELECT agent, count(*), min(event_time), max(event_time) FROM messages GROUP BY agent").fetchall()
+    return {"lanes_searched": [r[0] for r in rows],
+            "time_range": [_local(min((r[2] for r in rows if r[2]), default=None)),
+                           _local(max((r[3] for r in rows if r[3]), default=None))] if rows else None,
+            "rows": sum(r[1] for r in rows)}
+
+
+def _messages(c, where: str, args: list, order: str, limit: int) -> list[dict]:
+    rows = c.execute(f"SELECT {', '.join(store.COLUMNS)} FROM messages {where} ORDER BY {order} LIMIT ?", [*args, limit])
+    return [dict(zip(store.COLUMNS, r)) for r in rows]
+
+
+def excerpt(text: str, at: int = 0, chars: int = 600) -> str:
+    """`chars` of the text from about `at`, started at a word and marked where it was cut."""
+    if len(text) <= chars:
+        return text
+    start = max(0, min(at - chars // 6, len(text) - chars))
+    if start:
+        start = text.find(" ", start, start + 40) + 1 or start
+    return ("… " if start else "") + text[start:start + chars].strip() + (" …" if start + chars < len(text) else "")
 
 
 def _unwatched() -> list[str]:
@@ -99,26 +97,21 @@ def _unwatched() -> list[str]:
 # ── 1. search ─────────────────────────────────────────────────────────────────
 
 def search(query: str, agent: str | None = None, role: str | None = None,
-           limit: int = 10, min_rank: float = 0.0, order: str = "rank") -> dict:
-    hits = derived.search_fts(query, limit=limit, min_rank=min_rank, agent=agent, role=role)
-    if order == "time_asc":
-        hits.sort(key=lambda h: str(h["event_time"]))
-    elif order == "time_desc":
-        hits.sort(key=lambda h: str(h["event_time"]), reverse=True)
+           limit: int = 10, min_rank: float = 0.0, order: str = "rank", chars: int = 600) -> dict:
+    hits = [h for h in store.search(query, limit=limit, agent=agent, role=role) if h["rank"] >= min_rank]
+    if order in ("time_asc", "time_desc"):
+        hits.sort(key=lambda h: h["event_time"] or "", reverse=order == "time_desc")
     cov = _coverage()
-    env = _envelope(f"duckdb fts_bm25 over derived.messages ({cov['rows']} rows)", _unwatched())
+    env = _envelope(f"sqlite fts5 bm25 over {cov['rows']} messages, ranked again", _unwatched())
     if not hits:
         return {**env, "abstained": True,
-                "reason": f"no hit scored >= min_rank {min_rank} under fts_bm25 for query {query!r}",
+                "reason": f"no message matches {query!r}" + (f" with rank >= {min_rank}" if min_rank else ""),
                 "coverage": cov,
                 "hint": "absence here is evidence only about the lanes and dates in coverage; "
                         "try other keywords or widen the date range", "hits": []}
-    out = []
-    for h in hits:
-        text = h["text"]
-        excerpt = text if len(text) <= 600 else text[:600] + f"… (excerpt: 600 of {len(text)} chars — full via brain_get)"
-        out.append({"excerpt": excerpt, "rank": round(h["rank"], 3), "citation": _citation(h)})
-    return {**env, "abstained": False, "ranker": "fts_bm25", "hits": out, "coverage": cov}
+    return {**env, "abstained": False, "ranker": "fts5 bm25 + words matched, nearness, recency", "coverage": cov,
+            "hits": [{"excerpt": excerpt(h["text"], h["at"], chars), "rank": round(h["rank"], 3),
+                      "citation": _citation(h)} for h in hits]}
 
 
 # ── 2. get ────────────────────────────────────────────────────────────────────
@@ -148,83 +141,84 @@ def get(file: str, lines: list[int], expect_sha256: str | None = None, context: 
     return resp
 
 
+def read_messages(file: str, line: int, around: int = 1, chars: int = 6000) -> dict:
+    """The message at a citation and its neighbours, as text rather than raw JSON lines."""
+    m = store.LAKE_NAME.match(Path(file).name)
+    key = [m["session"], int(m["gen"] or 1)] if m else ["", 0]
+    with read_conn() as c:
+        before = _messages(c, "WHERE session_id = ? AND gen = ? AND line_no <= ?", [*key, line], "line_no DESC", around + 1)
+        after = _messages(c, "WHERE session_id = ? AND gen = ? AND line_no > ?", [*key, line], "line_no", around)
+    if not before or before[0]["line_no"] != line:
+        return {"error": f"no message at {file} line {line}"}
+    return {"file": file, "messages": [
+        {"line": x["line_no"], "role": x["role"], "ts": _local(x["event_time"]), "text": excerpt(x["text"], chars=chars)}
+        for x in [*reversed(before), *after]]}
+
+
 # ── 3. recent ─────────────────────────────────────────────────────────────────
 
 def recent(hours: int = 24, agent: str | None = None, role: str | None = None,
            limit: int = 20) -> dict:
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
-    where, params = ["event_time >= ?"], [since]
-    if agent:
-        where.append("agent = ?"); params.append(agent)
-    if role:
-        where.append("role = ?"); params.append(role)
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="milliseconds")
+    where, args = "WHERE event_time >= ?", [since]
+    for column, value in (("agent", agent), ("role", role)):
+        if value:
+            where += f" AND {column} = ?"
+            args.append(value)
     with read_conn() as c:
-        rows = c.execute(
-            f"SELECT msg_id, agent, session_id, role, model, text, CAST(event_time AS VARCHAR), CAST(captured_at AS VARCHAR), "
-            f"file_id, witness_gen, line_no FROM derived.messages "
-            f"WHERE {' AND '.join(where)} ORDER BY event_time DESC LIMIT {int(limit)}",
-            params).fetchall()
-        cols = ["msg_id","agent","session_id","role","model","text","event_time","captured_at",
-                "file_id","witness_gen","line_no"]
-    hits = [dict(zip(cols, r)) for r in rows]
+        hits = _messages(c, where, args, "event_time DESC", limit)
     cov = _coverage()
-    env = _envelope(f"derived.messages where event_time >= now()-{hours}h", _unwatched())
+    env = _envelope(f"messages where event_time >= now()-{hours}h", _unwatched())
     if not hits:
         return {**env, "hits": [], "ranker": "time_desc",
                 "note": f"0 events in the last {hours}h across lanes {cov['lanes_searched']} — "
                         f"coverage, not silence", "coverage": cov}
     return {**env, "ranker": "time_desc", "coverage": cov,
-            "hits": [{"excerpt": h["text"][:600], "citation": _citation(h)} for h in hits]}
+            "hits": [{"excerpt": excerpt(h["text"]), "citation": _citation(h)} for h in hits]}
 
 
 # ── 4. sessions ───────────────────────────────────────────────────────────────
 
-def sessions(date: str | None = None, agent: str | None = None, limit: int = 50) -> dict:
-    where, params = [], []
-    if date:
-        where.append("CAST(event_time AS DATE) = ?"); params.append(date)
-    if agent:
-        where.append("agent = ?"); params.append(agent)
-    w = ("WHERE " + " AND ".join(where)) if where else ""
+def _sessions(where: str, args: list, limit: int) -> list[dict]:
+    """Newest sessions first, each at its newest generation."""
+    keys = ("agent", "session_id", "lane", "gen", "first_ts", "last_ts", "n_messages", "n_user_turns")
     with read_conn() as c:
         rows = c.execute(
-            f"SELECT agent, session_id, witness_gen, CAST(min(event_time) AS VARCHAR), CAST(max(event_time) AS VARCHAR), "
-            f"count(*), sum(CASE WHEN role='user' THEN 1 ELSE 0 END) "
-            f"FROM derived.messages {w} GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT {int(limit)}",
-            params).fetchall()
-    env = _envelope(f"derived.messages grouped by session{' for ' + date if date else ''}")
-    return {**env, "sessions": [
-        {"agent": r[0], "session_id": r[1],
-         "file": _lake_rel(r[0], r[1], r[2]),
-         "first_ts": str(r[3]), "last_ts": str(r[4]),
-         "n_messages": r[5], "n_user_turns": r[6]} for r in rows],
-        "note": None if rows else "0 sessions matched — scope: derived.messages, filters as given"}
+            "SELECT agent, session_id, lane, max(gen), min(event_time), max(event_time), count(*), sum(role = 'user') "
+            f"FROM messages WHERE event_time IS NOT NULL {where} GROUP BY agent, session_id, lane "
+            "ORDER BY max(event_time) DESC LIMIT ?", [*args, limit]).fetchall()
+    out = [dict(zip(keys, r)) for r in rows]
+    for s in out:
+        s["file"] = _lake_rel(s)
+        s["first_ts"], s["last_ts"] = _local(s["first_ts"]), _local(s["last_ts"])
+        del s["lane"], s["gen"]
+    return out
+
+
+def sessions(date: str | None = None, agent: str | None = None, limit: int = 50) -> dict:
+    where, args = "", []
+    if date:
+        where += " AND date(event_time, 'localtime') = ?"
+        args.append(date)
+    if agent:
+        where += " AND agent = ?"
+        args.append(agent)
+    found = _sessions(where, args, limit)
+    return {**_envelope(f"messages grouped by session{' for ' + date if date else ''}"), "sessions": found,
+            "note": None if found else "0 sessions matched — scope: messages, filters as given"}
 
 
 def session_digests(limit: int = 5, chars: int = 400) -> dict:
     """Newest main sessions (subagents excluded), each with its opening ask and its
-    latest reply — a cheap "what have we been doing" built from the floor itself,
+    latest reply — a cheap "what have we been doing" built from the messages themselves,
     so it can never go stale the way a separate summariser can."""
+    found = _sessions(" AND agent <> 'claude-code-subagent'", [], limit)
     with read_conn() as c:
-        rows = c.execute(
-            "SELECT agent, session_id, max(witness_gen), CAST(min(event_time) AS VARCHAR), "
-            "CAST(max(event_time) AS VARCHAR), count(*), "
-            "arg_min(text, event_time) FILTER (WHERE role = 'user'), "
-            "arg_max(text, event_time) FILTER (WHERE role = 'assistant') "
-            "FROM derived.messages WHERE agent <> 'claude-code-subagent' AND event_time IS NOT NULL "
-            f"GROUP BY 1, 2 ORDER BY 5 DESC LIMIT {int(limit)}").fetchall()
-
-    def clip(t: str | None) -> str | None:
-        if t is None:
-            return None
-        t = " ".join(t.split())
-        return t if len(t) <= chars else t[:chars] + "…"
-
-    env = _envelope("derived.messages: newest sessions, first user turn + last assistant turn")
-    return {**env, "sessions": [
-        {"agent": r[0], "session_id": r[1], "file": _lake_rel(r[0], r[1], r[2]),
-         "first_ts": r[3], "last_ts": r[4], "n_messages": r[5],
-         "opening_ask": clip(r[6]), "latest_reply": clip(r[7])} for r in rows]}
+        for s in found:
+            for key, role, order in (("opening_ask", "user", "event_time, id"), ("latest_reply", "assistant", "event_time DESC, id DESC")):
+                m = _messages(c, "WHERE session_id = ? AND role = ? AND event_time IS NOT NULL", [s["session_id"], role], order, 1)
+                s[key] = excerpt(" ".join(m[0]["text"].split()), chars=chars) if m else None
+    return {**_envelope("messages: newest sessions, first user turn + last assistant turn"), "sessions": found}
 
 
 # ── 5. health ─────────────────────────────────────────────────────────────────
@@ -236,7 +230,7 @@ def health() -> dict:
     for l in _lanes():
         entry = {"lane": l["lane"], "mode": l["mode"]}
         if not l["enabled"]:
-            entry.update(verdict="disabled", reason="lane disabled in floor.lanes")
+            entry.update(verdict="disabled", reason="lane disabled in the lanes table")
             counts["disabled"] += 1
             lanes_out.append(entry)
             continue
@@ -249,9 +243,7 @@ def health() -> dict:
             if mts:
                 origin_newest = datetime.fromtimestamp(max(mts), tz=timezone.utc)
         with read_conn() as c:
-            floor_last = c.execute(
-                "SELECT CAST(max(captured_at) AS VARCHAR) FROM floor.raw_lines WHERE lane = ?", [l["lane"]]
-            ).fetchone()[0]
+            floor_last = c.execute("SELECT max(captured_at) FROM files WHERE lane = ?", [l["lane"]]).fetchone()[0]
         entry["origin_path"] = root
         entry["origin_newest"] = str(origin_newest) if origin_newest else None
         entry["floor_last_captured"] = str(floor_last) if floor_last else None
@@ -265,7 +257,7 @@ def health() -> dict:
                          reason="origin has content; floor has never captured this lane")
             counts["stale"] += 1
         else:
-            fl = datetime.fromisoformat(str(floor_last))  # VARCHAR from SQL (pytz-free path)
+            fl = datetime.fromisoformat(floor_last)
             if fl.tzinfo is None:
                 fl = fl.replace(tzinfo=timezone.utc)
             gap = (origin_newest - fl).total_seconds()

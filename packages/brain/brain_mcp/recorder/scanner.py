@@ -2,7 +2,7 @@
 
 A dead FSEvents/inotify listener is the canonical present-but-inactive failure:
 it looks identical to a quiet day. A scheduler-run poll (60s) has no daemon
-state to lose — its entire state is (glob result, floor.ingest_state), and the
+state to lose — its entire state is (glob result, the index's files table), and the
 scheduler restarts it every tick by construction. (Spec §2; P4 made Codex
 scanner-only; P5 made deltas primary for hookless lanes.)
 """
@@ -10,11 +10,10 @@ scanner-only; P5 made deltas primary for hookless lanes.)
 from __future__ import annotations
 
 import glob
-import json
 import re
 from pathlib import Path
 
-from .floor_db import read_conn
+from . import store
 from .visit import visit_origin
 
 # session-id extraction per lane, from the filename (all three dialects put it there)
@@ -49,30 +48,16 @@ def session_from_filename(lane: str, path: Path) -> str | None:
 
 
 def _lanes() -> list[dict]:
-    with read_conn() as c:
-        rows = c.execute(
-            "SELECT lane, agent, mode, root_glob FROM floor.lanes WHERE enabled"
-        ).fetchall()
+    with store.read_conn() as c:
+        rows = c.execute("SELECT lane, agent, mode, root_glob FROM lanes WHERE enabled").fetchall()
     return [dict(zip(["lane", "agent", "mode", "root_glob"], r)) for r in rows]
-
-
-def _known_sizes(lane: str) -> dict[str, int]:
-    """session -> size at the last visit, for one lane, read in one query.
-
-    visit_origin() opens the database for every file it is given. A tick visits
-    every transcript on disk and nearly all are unchanged, so those opens were
-    most of the tick: 1,702 opens and 37 of 47 s on 2026-12-23."""
-    with read_conn() as c:
-        return dict(c.execute(
-            "SELECT f.session_hint, s.last_size FROM floor.ingest_state s "
-            "JOIN floor.files f USING (file_id) WHERE f.lane = ?", [lane]).fetchall())
 
 
 def scan_tick(only_lane: str | None = None) -> dict:
     """One scanner pass over every enabled lane. Returns a per-lane verdict census.
 
     Hook-mode lanes are scanned too — the scanner is the hook's backstop (shared
-    ingest_state means they never double-ingest; the scanner only picks up what
+    state means they never double-ingest; the scanner only picks up what
     the hook missed: disabled hooks, subagent transcripts, missed Stops).
     """
     census: dict[str, dict] = {}
@@ -109,7 +94,7 @@ def scan_tick(only_lane: str | None = None) -> dict:
                 pass
         if skipped_duplicate:
             counts["skipped_duplicate_session"] = skipped_duplicate
-        known = _known_sizes(lane)
+        known = store.known_sizes(lane)
         for session, p in by_session.items():
             try:
                 # same test, same verdict as visit_origin(), without opening the database
@@ -128,16 +113,3 @@ def scan_tick(only_lane: str | None = None) -> dict:
             counts["skipped_no_session_id"] = skipped_no_session
         census[lane] = counts
     return census
-
-
-def main() -> None:  # pragma: no cover — CLI shim
-    from .floor_db import init_db
-    from .paths import ensure_layout
-
-    ensure_layout([l["lane"] for l in [] ] or ["cc_transcript", "codex_rollout", "pi_session"])
-    init_db()
-    print(json.dumps(scan_tick(), indent=2, default=str))
-
-
-if __name__ == "__main__":  # pragma: no cover
-    main()
