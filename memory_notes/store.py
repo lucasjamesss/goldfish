@@ -14,6 +14,11 @@ MEMORY_TYPES = ("user", "feedback", "project", "reference", "insight", "chat")
 INDEX_EXCLUDED_TYPES = ("chat", "insight")
 PERSONA_MAX_INSIGHTS = 5
 
+# Optional file in the notes folder that moves the lines of one topic out of MEMORY.md into index-<key>.md, so a session
+# loads one pointer per topic: {"key": {"label": "what the topic is", "match": "regex on the note name"}}.
+# The first matching group takes the note. Without the file, MEMORY.md is one flat list.
+GROUPS_FILE = "index-groups.json"
+
 def _unquote(value: str) -> str:
     """Strip YAML double/single quotes so descriptions read cleanly in MEMORY.md."""
     if len(value) >= 2 and value[0] == value[-1] == '"':
@@ -158,10 +163,19 @@ class MemoryStore:
     def _slug_path(self, name: str) -> Path:
         return self.root / f"{check_name(name)}.md"
 
+    def groups(self) -> dict:
+        try:
+            groups = json.loads((self.root / GROUPS_FILE).read_text())
+            return {key: g for key, g in groups.items() if g["label"] and re.compile(g["match"]) and check_name(f"index-{key}")}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
+            return {}  # a missing or broken groups file gives the flat index
+
     def write(self, note: Note) -> Path:
         if note.type not in MEMORY_TYPES:
             raise ValueError(f"type must be one of {MEMORY_TYPES}, got {note.type!r}")
         path = self._slug_path(note.name)
+        if path.name in {f"index-{key}.md" for key in self.groups()}:
+            raise ValueError(f"{path.name} is written by goldfish; pick another note name")
         # The description is one line in the frontmatter and in MEMORY.md; a newline
         # would add lines to both.
         note.description = " ".join(note.description.split())
@@ -220,8 +234,9 @@ class MemoryStore:
 
     def list(self, type: str | None = None) -> list[Note]:
         notes = []
+        generated = {"MEMORY.md", "PERSONA.md", *(f"index-{key}.md" for key in self.groups())}
         for path in sorted(self.root.glob("*.md")):
-            if path.name in ("MEMORY.md", "PERSONA.md"):
+            if path.name in generated:
                 continue
             try:
                 note = Note.from_markdown(path.read_text(), path=path)
@@ -239,11 +254,26 @@ class MemoryStore:
         ]
 
     def _rebuild_index(self) -> None:
-        lines = ["# Memory index", ""]
+        groups = self.groups()
+        flat, grouped = [], {key: [] for key in groups}
         for note in self.list():
             if note.type in INDEX_EXCLUDED_TYPES or note.superseded_by:
                 continue
-            lines.append(f"- [{note.name}]({note.path.name}) — {note.description}")
+            key = next((k for k, g in groups.items() if re.search(g["match"], note.name)), None)
+            line = f"- [{note.name}]({note.path.name}) — {note.description}"
+            (flat if key is None else grouped[key]).append((note, line))
+        lines = ["# Memory index", ""]
+        if groups:
+            lines += ["Notes on the topics below sit in one index per topic. Open that index before any work on the topic: it",
+                      "holds rules the user has already given.", ""]
+        for key, notes in grouped.items():
+            rules = sum(note.type == "feedback" for note, _ in notes)
+            label = groups[key]["label"]
+            (self.root / f"index-{key}.md").write_text(f"# Memory index: {label}\n\n" + "".join(f"{line}\n" for _, line in notes))
+            lines.append(f"- [index-{key}](index-{key}.md) — {label}: {len(notes)} notes, {rules} of them rules")
+        if groups:
+            lines.append("")
+        lines += [line for _, line in flat]
         self.index_path.write_text("\n".join(lines) + "\n")
 
     def _rebuild_persona(self) -> None:

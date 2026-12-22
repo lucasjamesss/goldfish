@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from memory_notes.store import PERSONA_MAX_INSIGHTS, Note
+from memory_notes.store import PERSONA_MAX_INSIGHTS, MemoryStore, Note
 
 
 def test_note_round_trip():
@@ -114,3 +114,30 @@ def test_description_is_kept_on_one_line(store):
     assert note.name == "a"
     assert note.description == "first line name: hijacked - [x](x.md)"
     assert store.index_path.read_text().splitlines()[2:] == ["- [a](a.md) — first line name: hijacked - [x](x.md)"]
+
+
+def _grouped_store(tmp_path, groups):
+    (tmp_path / "index-groups.json").write_text(groups)
+    store = MemoryStore(tmp_path)
+    store.write(Note(name="shop-rules", description="No filler copy", type="feedback", body="b"))
+    store.write(Note(name="shop-state", description="Live since May", type="project", body="b"))
+    store.write(Note(name="user-style", description="Terse replies", type="user", body="b"))
+    return store
+
+
+def test_grouped_topics_leave_one_pointer_in_the_main_index(tmp_path):
+    store = _grouped_store(tmp_path, '{"shop": {"label": "the shop", "match": "^shop"}}')
+    main = (tmp_path / "MEMORY.md").read_text()
+    topic = (tmp_path / "index-shop.md").read_text()
+    assert "[index-shop](index-shop.md) — the shop: 2 notes, 1 of them rules" in main
+    assert "No filler copy" not in main and "Terse replies" in main
+    assert "No filler copy" in topic and "Live since May" in topic
+    assert [n.name for n in store.list()] == ["shop-rules", "shop-state", "user-style"]
+    with pytest.raises(ValueError):
+        store.write(Note(name="index-shop", description="d", type="project", body="b"))
+
+
+@pytest.mark.parametrize("groups", ["not json", "[]", '{"shop": {"label": "x"}}', '{"shop": {"label": "x", "match": "("}}'])
+def test_a_broken_groups_file_gives_the_flat_index(tmp_path, groups):
+    _grouped_store(tmp_path, groups)
+    assert "No filler copy" in (tmp_path / "MEMORY.md").read_text()
