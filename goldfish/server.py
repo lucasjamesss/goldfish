@@ -533,7 +533,16 @@ async def serve_socket(path: Path) -> None:
             writer.close()
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.unlink(missing_ok=True)
+    if path.is_socket():
+        try:
+            _, probe = await asyncio.open_unix_connection(path)
+        except OSError:
+            path.unlink()  # left behind by a server that has stopped
+        else:
+            probe.close()
+            raise SystemExit(f"goldfish already serves {path}")
+    elif path.exists():
+        raise SystemExit(f"{path} exists and is not a socket")
     old = os.umask(0o177)
     try:
         listener = await asyncio.start_unix_server(session, path, limit=64 * 1024 * 1024)

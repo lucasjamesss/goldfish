@@ -27,7 +27,9 @@ _IMPORTED_TOOL = "[external_agent_tool_"
 _COPIES = re.compile(r"\s*(\[MESSAGE FROM NON-USER SOURCE[^\n]*\n\s*)?"
                      r"(<observed_from_primary_session>|Hello memory agent|You are a Claude-Mem|"
                      r"--- MODE SWITCH: PROGRESS SUMMARY|You are summarising a Claude Code session|"
-                     r"Base directory for this skill:|# AGENTS\.md instructions)")
+                     r"Base directory for this skill:|# AGENTS\.md instructions|Stop hook feedback:)")
+# Replies written for a machine: claude-mem's observer, and Codex's judge of each command.
+_MACHINE_REPLY = re.compile(r'\s*((```(xml)?\s*)?<(observation|summary)>\s*(<|Critical|learning)|\{"(risk_level|outcome)":)', re.I)
 _IDE_REQUEST = "## My request for Codex:"  # everything above it lists open files and tabs
 _EMPTY_REPLIES = re.compile(r"\s*(Not logged in · |No response requested\.|API Error|Prompt is too long|"
                             r"You've hit your session limit|Failed to authenticate)")
@@ -38,11 +40,11 @@ def clean(text: str, role: str) -> str:
     if text.startswith(_IMPORTED_TOOL):
         return ""
     if role == "assistant":
-        return "" if len(text) < 300 and _EMPTY_REPLIES.match(text) else text.strip()
-    if _COPIES.match(text):
-        return ""
+        empty = _MACHINE_REPLY.match(text) or len(text) < 300 and _EMPTY_REPLIES.match(text)
+        return "" if empty else text.strip()
     text = text.rpartition(_IDE_REQUEST)[2]
-    return _PLACEHOLDERS.sub("", _TAGS.sub("", _WRAPPED.sub("", text))).strip()
+    text = _PLACEHOLDERS.sub("", _TAGS.sub("", _WRAPPED.sub("", text))).strip()
+    return "" if _COPIES.match(text) else text  # after the wrappers: some copies arrive inside one
 
 
 def _text_of(content) -> str | None:

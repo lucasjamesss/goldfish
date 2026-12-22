@@ -38,12 +38,12 @@ def share_tick() -> dict:
     for lane, session, gen, size, sha, origin in rows:
         if len(done) == PER_TICK:
             break
-        try:
-            st = os.stat(origin)
-        except OSError:
-            continue  # the agent has deleted it: the lake file is the only copy already
         lake = lake_file(lane, session, gen)
-        if st.st_size != size or time.time() - st.st_mtime < SETTLED or lake.stat().st_size != size:
+        try:
+            st, held = os.stat(origin), os.stat(lake)
+        except OSError:
+            continue  # the agent has deleted it (then the lake holds the only copy), or the lake file is gone
+        if st.st_size != size or time.time() - st.st_mtime < SETTLED or held.st_size != size:
             continue
         new = lake.with_name("." + lake.name + ".clone")
         new.unlink(missing_ok=True)

@@ -239,6 +239,7 @@ class TestIndexing:
         ("Base directory for this skill: /x\n\nzebracorn", None),
         ("<system-reminder>zebracorn</system-reminder>", None),
         ("[Request interrupted by user]", None),
+        ("<system-reminder>be brief</system-reminder>\nBase directory for this skill: /x\n\nzebracorn", None),
         ("<system-reminder>be brief</system-reminder>\nwhere is the zebracorn?", "where is the zebracorn?"),
         ("<command-name>/x</command-name>\n<command-args>find the zebracorn</command-args>", "find the zebracorn"),
         ("# Context from my IDE setup:\n## Open tabs: a.py\n\n## My request for Codex:\nfix zebracorn", "fix zebracorn"),
@@ -247,6 +248,17 @@ class TestIndexing:
         _append(home, _line("user", text))
         assert [r[0] for r in _rows("SELECT text FROM messages ORDER BY line_no")][3:] == ([kept] if kept else [])
         assert _lake(home).read_bytes() == home["origin"].read_bytes(), "the lake keeps every byte"
+
+    @pytest.mark.parametrize("text,kept", [
+        ("<observation>\n<type>discovery</type>\n<title>zebracorn</title>\n</observation>", False),
+        ("```xml\n<summary>\n<request>zebracorn</request>\n</summary>\n```", False),
+        ('{"risk_level":"low","outcome":"allow","rationale":"zebracorn"}', False),
+        ("Use <summary>zebracorn</summary> inside <details>.", True),
+        ("<summary>zebracorn</summary> goes first in the block.", True),
+    ])
+    def test_replies_written_for_a_machine_are_not_indexed(self, home, text, kept):
+        _append(home, _line("assistant", text))
+        assert len(_rows("SELECT text FROM messages")) == 3 + kept
 
     def test_a_repeated_text_is_found_once_where_it_was_first_said(self, home):
         from brain_mcp.recorder import store
@@ -409,6 +421,14 @@ class TestShare:
         assert _lake(home).read_bytes() == before
         home["origin"].unlink()
         assert _lake(home).read_bytes() == before
+
+    def test_a_missing_lake_file_does_not_stop_the_tick(self, home):
+        from brain_mcp.recorder import share
+
+        _scan()
+        self._old(home)
+        _lake(home).unlink()
+        assert share.share_tick() == {}
 
     def test_a_transcript_that_grows_again_is_recorded_as_before(self, home):
         from brain_mcp.recorder import share
