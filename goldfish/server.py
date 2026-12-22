@@ -18,9 +18,9 @@
                         accumulated so far, as one evolving document)
   goldfish_status    -> health across all backends
 
-brain-mcp and claude-mem each remain independently installable and useful; this
-server does not replace them, it gives a caller one place to ask "what do we
-know" without deciding up front which tier holds the answer.
+brain-mcp remains independently installable and useful; this server gives a caller
+one place to ask "what do we know" without deciding up front which tier holds the
+answer.
 """
 
 from __future__ import annotations
@@ -37,7 +37,6 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.server.stdio import stdio_server
 
 from . import config
-from . import context_bridge
 from .wiki import CATEGORIES as WIKI_CATEGORIES, WikiStore
 from memory_notes import MemoryStore, Note
 from memory_notes.store import check_name
@@ -251,24 +250,11 @@ def _neg_date(d: str) -> int:
 @mcp.tool(title="Recent sessions: what we have been doing", annotations={"readOnlyHint": True})
 def goldfish_context(limit: int = 5) -> dict[str, Any]:
     """Newest Claude Code / Codex sessions from the transcript recorder, each with its
-    opening ask and latest reply. Old claude-mem summaries, if that archive still
-    exists, are appended and labelled as archive."""
-    out: dict[str, Any] = {}
+    opening ask and latest reply."""
     try:
-        out["sessions"] = _brain_api().session_digests(limit=limit)["sessions"]
-        out["available"] = True
-    except Exception as e:  # noqa: BLE001 - surface backend failure, keep the archive path
-        out["available"] = False
-        out["reason"] = f"transcript recorder unavailable: {e}"
-    db = config.claude_mem_db()
-    if context_bridge.is_available(db):
-        fresh = context_bridge.freshness(db)
-        out["claude_mem_archive"] = {
-            "note": "goldfish reads recent context from the transcript recorder; these claude-mem summaries are an archive, not recent context",
-            "newest_summary": fresh.get("newest_summary"),
-            "summaries": context_bridge.recent_session_summaries(db, limit=min(limit, 3)),
-        }
-    return out
+        return {"sessions": _brain_api().session_digests(limit=limit)["sessions"], "available": True}
+    except Exception as e:  # noqa: BLE001 - surface backend failure
+        return {"available": False, "reason": f"transcript recorder unavailable: {e}"}
 
 
 @mcp.tool(title="Write a curated, durable memory note")
@@ -498,12 +484,6 @@ def goldfish_status() -> dict[str, Any]:
         status["brain"] = _brain_api().health()
     except Exception as e:  # noqa: BLE001 - surface any backend failure as status, not a crash
         status["brain"] = {"ok": False, "error": str(e)}
-
-    db = config.claude_mem_db()
-    # goldfish no longer reads claude-mem for recent context. Its DB, if present, is
-    # an archive: report it, but a missing archive is not a health failure.
-    status["claude_mem"] = {"retired": True, "archive_present": context_bridge.is_available(db),
-                            "db_path": str(db)}
 
     notes = _store.list()
     status["memory_notes"] = {"ok": True, "count": len(notes), "root": str(_store.root),

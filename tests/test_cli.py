@@ -18,7 +18,7 @@ def test_remember_and_recall(server, capsys):
 
 def test_status_prints_json(server, capsys):
     cli.main(["status"])
-    assert set(json.loads(capsys.readouterr().out)) == {"brain", "claude_mem", "memory_notes", "persona", "wiki"}
+    assert set(json.loads(capsys.readouterr().out)) == {"brain", "memory_notes", "persona", "wiki"}
 
 
 def test_persona_without_insights(server, capsys):

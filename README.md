@@ -24,19 +24,19 @@ behind one server, so the agent has one place to ask and you have one thing to i
            \         |         /     MCP over stdio
             v        v        v
               goldfish serve
-            /        |        \
-           v         v         v
-     brain-mcp   claude-mem    notes ──────────┐
-     ~/.brain    archive       ~/.goldfish/    │ compiled by the agent
-        │        (optional,    memory          v
-        │         read-only)                  wiki
-        └───────────────────────────────────> ~/.goldfish/wiki
+            /                 \
+           v                   v
+     brain-mcp               notes ──────────┐
+     ~/.brain                ~/.goldfish/    │ compiled by the agent
+        │                    memory          v
+        │                                   wiki
+        └─────────────────────────────────> ~/.goldfish/wiki
 ```
 
 | Tier | Where the data lives | Tools |
 |---|---|---|
 | Transcript history | [brain-mcp](https://github.com/mordechaipotash/brain-mcp), vendored in `packages/brain`. It copies session files byte for byte into an append-only store under `~/.brain` and indexes what people and agents wrote in one SQLite file for full-text (BM25) search. | `goldfish_search`, `goldfish_read`, `goldfish_reflect` |
-| Recent sessions | brain-mcp's message table: the newest sessions, each with its opening ask and latest reply, so it is never staler than the last recorder run. An old [claude-mem](https://github.com/thedotmack/claude-mem) SQLite database, if present, is opened read-only and appended as a labelled archive. | `goldfish_context` |
+| Recent sessions | brain-mcp's message table: the newest sessions, each with its opening ask and latest reply, so it is never staler than the last recorder run. | `goldfish_context` |
 | Notes | Markdown files with frontmatter in `~/.goldfish/memory`, written by goldfish. | `goldfish_remember`, `goldfish_recall`, `goldfish_save_chat`, `goldfish_persona` |
 | Wiki | Interlinked markdown pages in `~/.goldfish/wiki`, written by the agent from the tiers above; goldfish keeps the index, the log, sources and backlinks. See [The wiki](#the-wiki). | `goldfish_wiki`, `goldfish_wiki_write`, `goldfish_wiki_lint` |
 
@@ -58,7 +58,7 @@ the next run builds it again from the store, which takes a few minutes for sever
 |---|---|
 | `goldfish_search(query, agent?, limit?)` | Full-text search over recorded transcripts. Every hit is the passage that matches, with a citation (file, line, sha256 of the line) that can be checked against the source; no match returns an explicit abstention. The best 100 matches are ranked again by how many of the words they hold, how close together, how recent they are and who wrote them, and near copies of a better hit are left out. Up to three matching notes come back under `notes`, best match first, superseded notes last. |
 | `goldfish_read(file, line, around?, max_chars?)` | The whole message behind a hit and the messages around it. |
-| `goldfish_context(limit?)` | Newest Claude Code and Codex sessions from the recorder, each with its opening ask and latest reply. Old claude-mem summaries, if that database exists, are appended as an archive. |
+| `goldfish_context(limit?)` | Newest Claude Code and Codex sessions from the recorder, each with its opening ask and latest reply. |
 | `goldfish_remember(name, description, type, content, supersedes?)` | Write or replace a note. `type` is one of `user`, `feedback`, `project`, `reference`, `insight`, `chat`. The name must be a plain file name: no slashes, no leading dot. `supersedes` lists older notes this one replaces: they stay on disk and searchable but leave `MEMORY.md`, and reading one points to its replacement. |
 | `goldfish_recall(name?, query?, type?)` | Read one note, search notes by text, or list them, optionally by type. |
 | `goldfish_save_chat(title, summary)` | Save a conversation summary as a `chat` note. Meant for chat apps that keep no transcripts on disk. |
@@ -67,7 +67,7 @@ the next run builds it again from the store, which takes a few minutes for sever
 | `goldfish_wiki(page?, query?)` | The compiled wiki. No arguments: the index and the latest log entries. `page`: one page with its sources and backlinks (`"schema"` returns the conventions). `query`: matching pages. |
 | `goldfish_wiki_write(page, title, category, summary, content, sources?, op?)` | Create or replace a page. Sources are merged with the page's existing ones; `index.md` and `log.md` are updated; links to pages that do not exist are reported. |
 | `goldfish_wiki_lint(stale_days?, recent_sessions?)` | Health check with no model call: broken links, orphans, pages without sources, pages older than a note they cite, stale pages, open contradictions. Also the ingest queue: notes and recent sessions no page cites yet. |
-| `goldfish_status()` | Health of each tier: brain-mcp's freshness per capture lane, whether a claude-mem archive exists, and note counts (including superseded notes). |
+| `goldfish_status()` | Health of each tier: brain-mcp's freshness per capture lane, and note counts (including superseded notes). |
 
 The server's MCP instructions tell the agent how to use these. For example, it should save
 corrections from the user as `feedback` notes, and in chat apps call `goldfish_recall` at the
@@ -241,7 +241,6 @@ uv run goldfish wiki brief --cwd ~/code/my-project
 | `GOLDFISH_MEMORY_HOME` | `~/.goldfish/memory` | Notes folder |
 | `GOLDFISH_WIKI_HOME` | `~/.goldfish/wiki` | Wiki folder |
 | `GOLDFISH_READ_ONLY` | unset | Set to `1` to serve only the read tools |
-| `CLAUDE_MEM_DB` | `~/.claude-mem/claude-mem.db` | old claude-mem database, appended by `goldfish_context` as an archive if present |
 | `BRAIN_HOME` | `~/.brain` | brain-mcp's transcript store and index |
 | `GOLDFISH_HOME` | `~/.local/share/goldfish` | Install folder (installer and uninstaller) |
 | `GOLDFISH_REF` | `master` | Branch, tag or commit the installer fetches |
@@ -318,7 +317,7 @@ commands on macOS and Linux.
 ## Repository layout
 
 ```
-goldfish/              MCP server, CLI, claude-mem bridge, desktop config helper
+goldfish/              MCP server, CLI, wiki, desktop config helper
 memory_notes/          notes store: markdown files plus generated MEMORY.md and PERSONA.md
 tests/                 goldfish's tests
 packages/brain/        brain-mcp, vendored (MIT)

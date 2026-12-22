@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
@@ -56,31 +55,15 @@ def test_persona(server):
     assert "## short-answers" in persona["content"]
 
 
-def test_context_without_claude_mem(server):
-    assert server.goldfish_context()["available"] is False
-
-
-def test_context_appends_claude_mem_archive(server, tmp_path, monkeypatch):
-    db = tmp_path / "claude-mem.db"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE session_summaries (id INTEGER PRIMARY KEY, request TEXT, created_at TEXT)")
-    con.executemany("INSERT INTO session_summaries (request, created_at) VALUES (?, ?)",
-                    [("older", "2026-01-01T00:00:00Z"), ("newer", "2026-02-01T00:00:00Z")])
-    con.commit()
-    con.close()
-    monkeypatch.setenv("CLAUDE_MEM_DB", str(db))
-    out = server.goldfish_context(limit=1)
-    # No transcript recorder in the test environment: context reports why, and the
-    # claude-mem archive is still appended and labelled.
-    assert out["available"] is False and "reason" in out
-    assert [s["request"] for s in out["claude_mem_archive"]["summaries"]] == ["newer"]
+def test_context_without_transcripts_says_why(server):
+    out = server.goldfish_context()
+    assert out["available"] is False and "no transcript index" in out["reason"]
 
 
 def test_status(server):
     server.goldfish_remember("a", "d", "project", "b")
     status = server.goldfish_status()
     assert status["brain"]["ok"] is False
-    assert status["claude_mem"]["archive_present"] is False
     assert status["memory_notes"]["count"] == 1
     assert status["persona"]["insight_count"] == 0
 
