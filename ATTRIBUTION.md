@@ -1,6 +1,6 @@
 # Attribution
 
-goldfish bundles two open-source projects under `packages/` and adds its own code that puts them
+goldfish bundles one open-source project under `packages/` and adds its own code that puts it
 behind one MCP server. The MIT license in [LICENSE](LICENSE) covers goldfish's own code only:
 `goldfish/`, `memory_notes/`, `tests/`, the install scripts and the docs. Everything under
 `packages/` keeps its upstream license.
@@ -25,26 +25,5 @@ behind one MCP server. The MIT license in [LICENSE](LICENSE) covers goldfish's o
     transcripts that changed, and Claude Code subagents are captured;
   - value-level secret redaction, and session digests for `goldfish_context`.
 
-## packages/claude-mem: claude-mem
-
-- Upstream: [thedotmack/claude-mem](https://github.com/thedotmack/claude-mem), commit `fae697a`
-  (package version 13.15.2)
-- Author: Alex Newman
-- License: Apache License 2.0, full text in `packages/claude-mem/LICENSE` and
-  `packages/claude-mem/NOTICE`
-- Used for: its SQLite database only. `goldfish/context_bridge.py` opens
-  `~/.claude-mem/claude-mem.db` read-only for `goldfish_context`. goldfish does not run
-  claude-mem's hooks or worker and never writes to its database.
-- Local changes: none to the files included. 14 upstream files are left out, among them the
-  Docker setup and `plugin/.mcp.json`. One file is extra: `.codex-marketplace-install.json`,
-  written by Codex's plugin installer, which records the upstream commit.
-
-## LLM Wiki (idea only)
-
-- Source: Andrej Karpathy, [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
-- Used for: the design of the wiki tier (`goldfish/wiki.py`): raw sources, a wiki the LLM
-  maintains, a schema file, and the ingest, query and lint operations with `index.md` and
-  `log.md`. No code or text is copied; the gist describes a pattern and ships no code.
-
-If you maintain either project and would like the attribution or the vendoring changed, please
+If you maintain brain-mcp and would like the attribution or the vendoring changed, please
 open an issue.

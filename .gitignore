@@ -14,8 +14,6 @@ build/
 dist/
 dist-*/
 
-# node (claude-mem)
-node_modules/
 *.log
 
 # os

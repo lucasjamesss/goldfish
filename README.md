@@ -322,7 +322,6 @@ goldfish/              MCP server, CLI, claude-mem bridge, desktop config helper
 memory_notes/          notes store: markdown files plus generated MEMORY.md and PERSONA.md
 tests/                 goldfish's tests
 packages/brain/        brain-mcp, vendored (MIT)
-packages/claude-mem/   claude-mem, vendored (Apache-2.0); goldfish only reads its database
 install.sh             installer
 uninstall.sh           uninstaller
 ```
@@ -348,5 +347,5 @@ Ideas and bug reports are welcome as issues.
 ## Credits and license
 
 goldfish's own code is MIT licensed, see [LICENSE](LICENSE). brain-mcp (MIT, by Mordechai Potash)
-and claude-mem (Apache-2.0, by Alex Newman) are vendored under `packages/` with their own
-licenses. [ATTRIBUTION.md](ATTRIBUTION.md) lists the upstream versions and local changes.
+is vendored under `packages/` with its own license. [ATTRIBUTION.md](ATTRIBUTION.md) lists the
+upstream version and local changes.

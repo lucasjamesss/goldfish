@@ -2,7 +2,7 @@
 
 Combines three tiers behind one MCP server:
   - brain-mcp    : full cited transcript history (vendored, packages/brain)
-  - claude-mem   : session-compression context cache (vendored, packages/claude-mem)
+  - claude-mem   : session-compression context cache (optional archive, read-only)
   - memory_notes : curated, durable facts (new, this repo)
 
 See README.md for architecture and ATTRIBUTION.md for upstream credit.
