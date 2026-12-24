@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -24,13 +25,13 @@ def home(tmp_path, monkeypatch):
     origin = origin_root / f"{SESSION}.jsonl"
     shutil.copy(FIXTURE, origin)
 
-    from brain_mcp.recorder import floor_db, paths
+    from brain_mcp.recorder import paths, store
 
     paths.ensure_layout(["cc_transcript"])
-    floor_db.init_db()
-    with floor_db.write_conn() as c:
+    store.init_db()
+    with store.write_conn() as c:
         c.execute(
-            "UPDATE floor.lanes SET root_glob = ? WHERE lane = 'cc_transcript'",
+            "UPDATE lanes SET root_glob = ? WHERE lane = 'cc_transcript'",
             [str(origin_root / "**/*.jsonl")],
         )
     return {"origin": origin, "home": Path(os.environ["BRAIN_HOME"])}
@@ -38,6 +39,13 @@ def home(tmp_path, monkeypatch):
 
 def _lake(home) -> Path:
     return home["home"] / "lake" / "cc_transcript" / f"{SESSION}.jsonl"
+
+
+def _rows(sql: str, *args) -> list:
+    from brain_mcp.recorder.store import read_conn
+
+    with read_conn() as c:
+        return c.execute(sql, args).fetchall()
 
 
 def _scan():
@@ -79,17 +87,12 @@ class TestScannerVisits:
         assert g2.exists(), "generation-2 lake file"
         assert _lake(home).exists(), "generation-1 KEPT (supersede, never delete)"
 
-    def test_raw_lines_and_manifest_written(self, home):
+    def test_state_and_manifest_written(self, home):
         _scan()
-        from brain_mcp.recorder.floor_db import read_conn
-
-        with read_conn() as c:
-            n = c.execute("SELECT count(*) FROM floor.raw_lines").fetchone()[0]
-            nn = c.execute(
-                "SELECT count(*) FROM floor.raw_lines WHERE captured_at IS NULL"
-            ).fetchone()[0]
-        assert n == len(FIXTURE.read_bytes().splitlines())
-        assert nn == 0, "captured_at NOT NULL, ever"
+        data = FIXTURE.read_bytes()
+        assert _rows("SELECT gen, offset, line_no, prefix_sha256 FROM files") == [
+            (1, len(data), len(data.splitlines()), hashlib.sha256(data).hexdigest())]
+        assert _rows("SELECT count(*) FROM messages WHERE captured_at IS NULL") == [(0,)]
         manifest = home["home"] / "manifest" / "manifest.jsonl"
         entries = [json.loads(l) for l in manifest.read_text().splitlines()]
         assert entries and all(e["v"] == 1 for e in entries)
@@ -162,15 +165,13 @@ class TestHookDrain:
         cut = len(lines) // 2
         (self._spool(home) / f"{SESSION}.turn-0-{cut}.jsonl").write_bytes(b"".join(lines[:cut]))
         from brain_mcp.recorder.drain import drain_tick
-        from brain_mcp.recorder.floor_db import read_conn
 
         drain_tick()
+        assert _rows("SELECT abs_path FROM files")[0][0].startswith("spool://")
         _scan()  # scanner sees the full origin; must CONTINUE, not restart
-        with read_conn() as c:
-            fids = c.execute("SELECT count(DISTINCT file_id) FROM floor.raw_lines").fetchone()[0]
-            n = c.execute("SELECT count(*) FROM floor.raw_lines WHERE witness_gen=1").fetchone()[0]
-        assert fids == 1, "one identity per session across hook+scanner"
-        assert n == len(lines), "no double-ingest"
+        assert _rows("SELECT gen, line_no, abs_path FROM files") == [(1, len(lines), str(home["origin"]))], \
+            "one identity per session across hook+scanner, and the real path replaces the spool's"
+        assert _rows("SELECT count(*), count(DISTINCT line_no) FROM messages") == [(3, 3)], "no double-ingest"
         assert _lake(home).read_bytes() == b"".join(lines)
 
 
@@ -190,71 +191,113 @@ class TestDuplicateSessionFiles:
         assert _lake(home).read_bytes() == home["origin"].read_bytes(), "largest origin wins"
 
 
-class TestDerivedRefresh:
-    def test_incremental_refresh_picks_up_appends(self, home):
-        from brain_mcp.recorder import derived
+def _line(role, content, minute=0, **extra) -> bytes:
+    return (json.dumps({"type": role, "message": {"role": role, "content": content},
+                        "timestamp": f"2026-12-01T10:{minute:02d}:00Z", **extra}) + "\n").encode()
+
+
+def _append(home, *lines: bytes):
+    with open(home["origin"], "ab") as f:
+        f.writelines(lines)
+    _scan()
+
+
+class TestIndexing:
+    def test_an_appended_message_is_searchable_after_the_same_tick(self, home):
+        from brain_mcp.recorder import store
 
         _scan()
-        first = derived.refresh(rebuild_fts=False)
-        assert derived.refresh(rebuild_fts=False)["new_messages"] == 0, "idempotent"
-        with open(home["origin"], "ab") as f:
-            f.write(b'{"type":"user","message":{"role":"user","content":"incremental probe"},'
-                    b'"timestamp":"2026-12-01T10:00:00Z"}\n')
-        _scan()
-        r = derived.refresh(rebuild_fts=False)
-        assert r["new_messages"] == 1
-        assert r["total"] == first["total"] + 1
+        _append(home, _line("user", "zebracorn tailprobe"))
+        assert [h["text"] for h in store.search("zebracorn")] == ["zebracorn tailprobe"]
+        assert store.search("nosuchterm") == []
 
-
-    def test_message_fields_come_through_the_single_parse_views(self, home):
-        """The dialect views read every field from one json_extract call per line."""
-        from brain_mcp.recorder import derived, floor_db
-
-        with open(home["origin"], "ab") as f:
-            # tool-result-only user turn: no text, so it is not a message
-            f.write(b'{"type":"user","message":{"role":"user","content":[{"type":"tool_result",'
-                    b'"content":"' + b"x" * 5000 + b'"}]},"timestamp":"2026-12-01T10:00:00Z"}\n')
-            f.write(b'{"type":"assistant","isSidechain":true,"message":{"role":"assistant",'
-                    b'"model":"probe-model","content":[{"type":"text","text":"sidechain probe"}]},'
-                    b'"timestamp":"2026-12-01T10:00:01Z"}\n')
-        _scan()
-        derived.refresh(rebuild_fts=False)
-        with floor_db.read_conn() as c:
-            rows = c.execute("SELECT agent, role, model, text FROM derived.messages "
-                             "ORDER BY line_no").fetchall()
+    def test_message_fields(self, home):
+        _append(home,
+                # tool-result-only user turn: no text, so it is not a message
+                _line("user", [{"type": "tool_result", "content": "x" * 5000}]),
+                _line("assistant", [{"type": "text", "text": "sidechain probe"}], isSidechain=True))
+        rows = _rows("SELECT agent, role, model, text, event_time FROM messages ORDER BY line_no")
         assert len(rows) == 4, "three fixture turns plus the sidechain reply; tool result dropped"
         assert rows[1][1:3] == ("assistant", "claude-sonnet-4-20250514")
         assert rows[0][3].startswith("Can you explain how async/await works")
-        assert rows[3] == ("claude-code-subagent", "assistant", "probe-model", "sidechain probe")
+        assert rows[3] == ("claude-code-subagent", "assistant", None, "sidechain probe", "2026-12-01T10:00:00.000+00:00")
 
+    def test_a_searcher_does_not_wait_for_a_writer(self, home):
+        import time
+        from brain_mcp.recorder import store
 
-class TestFtsDebounce:
-    def test_rebuild_is_debounced_and_tail_stays_searchable(self, home, monkeypatch):
-        from brain_mcp.recorder import derived
+        _append(home, _line("user", "zebracorn"))
+        with store.write_conn() as c:
+            c.execute("UPDATE files SET line_no = line_no")  # the write lock is held from here
+            t = time.monotonic()
+            assert len(store.search("zebracorn")) == 1
+            assert time.monotonic() - t < 1
 
-        monkeypatch.setenv("BRAIN_FTS_MIN_INTERVAL", "600")
+    @pytest.mark.parametrize("text,kept", [
+        ("[external_agent_tool_result] zebracorn", None),
+        ("<observed_from_primary_session>\n<what_happened>zebracorn</what_happened>", None),
+        ("Base directory for this skill: /x\n\nzebracorn", None),
+        ("<system-reminder>zebracorn</system-reminder>", None),
+        ("[Request interrupted by user]", None),
+        ("<system-reminder>be brief</system-reminder>\nBase directory for this skill: /x\n\nzebracorn", None),
+        ("<system-reminder>be brief</system-reminder>\nwhere is the zebracorn?", "where is the zebracorn?"),
+        ("<command-name>/x</command-name>\n<command-args>find the zebracorn</command-args>", "find the zebracorn"),
+        ("# Context from my IDE setup:\n## Open tabs: a.py\n\n## My request for Codex:\nfix zebracorn", "fix zebracorn"),
+    ])
+    def test_only_what_the_person_wrote_is_indexed(self, home, text, kept):
+        _append(home, _line("user", text))
+        assert [r[0] for r in _rows("SELECT text FROM messages ORDER BY line_no")][3:] == ([kept] if kept else [])
+        assert _lake(home).read_bytes() == home["origin"].read_bytes(), "the lake keeps every byte"
+
+    @pytest.mark.parametrize("text,kept", [
+        ("<observation>\n<type>discovery</type>\n<title>zebracorn</title>\n</observation>", False),
+        ("```xml\n<summary>\n<request>zebracorn</request>\n</summary>\n```", False),
+        ('{"risk_level":"low","outcome":"allow","rationale":"zebracorn"}', False),
+        ("Use <summary>zebracorn</summary> inside <details>.", True),
+        ("<summary>zebracorn</summary> goes first in the block.", True),
+    ])
+    def test_replies_written_for_a_machine_are_not_indexed(self, home, text, kept):
+        _append(home, _line("assistant", text))
+        assert len(_rows("SELECT text FROM messages")) == 3 + kept
+
+    def test_a_repeated_text_is_found_once_where_it_was_first_said(self, home):
+        from brain_mcp.recorder import store
+
+        _append(home, _line("assistant", "The zebracorn lives in Perth.", 1),
+                _line("assistant", "the zebracorn  lives in Perth.", 2),
+                _line("assistant", "The zebracorn lives in Perth. Yes.", 3))
+        hits = store.search("zebracorn")
+        assert [h["event_time"][14:16] for h in hits] == ["01"], "same words, then nearly the same words"
+        assert _rows("SELECT count(*) FROM messages WHERE text LIKE '%zebracorn%'") == [(3,)], "all rows are kept"
+
+    def test_ranking(self, home):
+        """All of the words close together beat some of them, or all of them far apart."""
+        from brain_mcp.recorder import store
+
+        _append(home, _line("assistant", "zebracorn " * 5, 1),
+                _line("assistant", "The zebracorn is here." + " filler" * 300 + " It has a deadline.", 2),
+                _line("assistant", "The zebracorn deadline is Friday." + " other" * 300, 3))
+        assert [h["event_time"][14:16] for h in store.search("what is the zebracorn deadline?")][0] == "03"
+
+    def test_rebuild_from_the_lake_gives_the_same_index(self, home):
+        """The index is a cache: what the ticks built and what the lake rebuilds are equal."""
+        from brain_mcp.recorder import store
+
+        _append(home, _line("user", "zebracorn one"))
+        _append(home, _line("user", "zebracorn two \ud800"))
+        home["origin"].write_bytes(_line("user", "rewritten"))  # a second generation
         _scan()
-        assert derived.refresh()["fts_rebuilt"] is True, "first build happens at once"
-        with open(home["origin"], "ab") as f:
-            f.write(b'{"type":"user","message":{"role":"user","content":"zebracorn tailprobe"},'
-                    b'"timestamp":"2026-12-01T10:00:00Z"}\n')
-        _scan()
-        r = derived.refresh()
-        assert r["new_messages"] == 1 and r["fts_rebuilt"] is False, "inside the interval: no rebuild"
-        hits = derived.search_fts("zebracorn tailprobe")
-        assert len(hits) == 1 and "zebracorn" in hits[0]["text"], "unindexed tail still found"
-        assert derived.search_fts("zebracorn nosuchterm") == [], "every term must match"
-
-        monkeypatch.setenv("BRAIN_FTS_MIN_INTERVAL", "0")
-        assert derived.refresh()["fts_rebuilt"] is True, "interval elapsed + pending rows: rebuild"
-        assert derived.refresh()["fts_rebuilt"] is False, "nothing pending: no rebuild"
-        hits = derived.search_fts("zebracorn")
-        assert len(hits) == 1, "indexed now, and not duplicated by the tail scan"
+        tables = ("SELECT * FROM lanes", "SELECT * FROM files", "SELECT session_id, gen, line_no, agent, role, model, event_time, captured_at, "
+                  "text, hash FROM messages ORDER BY gen, line_no", "SELECT count(*) FROM fts_docsize")
+        before = [_rows(t) for t in tables]
+        assert store.rebuild() == {"rebuilt_from_files": 2, "messages": 6}
+        assert [_rows(t) for t in tables] == before
+        assert _scan()["cc_transcript"] == {"unchanged": 1}
 
 
 class TestSubagentTranscripts:
     def test_subagent_file_is_ingested_and_searchable(self, home):
-        from brain_mcp.recorder import derived, api
+        from brain_mcp.recorder import api
 
         parent = home["origin"].parent / SESSION / "subagents"
         parent.mkdir(parents=True)
@@ -271,105 +314,140 @@ class TestSubagentTranscripts:
                 f"{SESSION}_wf_9f8e7d6c-1a2_agent-0011aabb.jsonl").exists()
         lake = home["home"] / "lake" / "cc_transcript" / f"{SESSION}_agent-a1b2c3d4e5f6.jsonl"
         assert lake.read_bytes() == sub.read_bytes()
-        derived.refresh()
+        assert _rows("SELECT count(*) FROM messages WHERE text LIKE '%quokkafern%'") == [(2,)]
         hits = api.search("quokkafern")["hits"]
-        assert len(hits) == 2
+        assert len(hits) == 1, "two agents were given the same brief: it is shown once"
         c = hits[0]["citation"]
         assert c["agent"] == "claude-code-subagent" and c["sha256"], "citation resolves to the lake"
 
 
-class TestCodexAndMigration:
-    CODEX_SESSION = "019a48d3-4aaf-7ae0-a39d-bbe3e32f3c2e"
-
-    def _codex_home(self, home):
-        from brain_mcp.recorder import floor_db, paths
-
-        root = home["origin"].parent.parent / "codex" / "2026" / "12" / "01"
-        root.mkdir(parents=True)
-        rollout = root / f"rollout-2026-12-01T10-00-00-{self.CODEX_SESSION}.jsonl"
-        lines = [
-            {"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": self.CODEX_SESSION}},
-            {"timestamp": "2026-12-01T10:00:01Z", "type": "response_item",
-             "payload": {"type": "message", "role": "user",
-                         "content": [{"type": "input_text", "text": "codex wombatprobe question"}]}},
-            {"timestamp": "2026-12-01T10:00:02Z", "type": "response_item",
-             "payload": {"type": "message", "role": "assistant",
-                         "content": [{"type": "output_text", "text": "codex wombatprobe answer"}]}},
-        ]
-        rollout.write_text("".join(json.dumps(x) + "\n" for x in lines))
-        paths.ensure_layout(["codex_rollout"])
-        with floor_db.write_conn() as c:
-            c.execute("UPDATE floor.lanes SET root_glob = ? WHERE lane = 'codex_rollout'",
-                      [str(root.parent.parent.parent / "**/*.jsonl")])
+class TestOtherAgents:
+    def _record(self, home, lane, name, lines):
+        from brain_mcp.recorder import paths, store
         from brain_mcp.recorder.scanner import scan_tick
-        scan_tick(only_lane="codex_rollout")
 
-    def test_codex_messages_get_ids_and_text(self, home):
-        from brain_mcp.recorder import derived, floor_db
+        root = home["home"].parent / lane
+        root.mkdir()
+        (root / name).write_text("".join(json.dumps(x) + "\n" for x in lines))
+        paths.ensure_layout([lane])
+        with store.write_conn() as c:
+            c.execute("UPDATE lanes SET root_glob = ? WHERE lane = ?", [str(root / "*.jsonl"), lane])
+        scan_tick(only_lane=lane)
+        return root / name
 
-        self._codex_home(home)
-        derived.refresh(rebuild_fts=False)
-        with floor_db.read_conn() as c:
-            rows = c.execute("SELECT msg_id, agent, role, text FROM derived.messages "
-                             "WHERE agent = 'codex' ORDER BY line_no").fetchall()
-            cols = [r[0] for r in c.execute(
-                "SELECT column_name FROM duckdb_columns() WHERE schema_name = 'derived' "
-                "AND table_name = 'messages'").fetchall()]
-        assert [r[2:] for r in rows] == [("user", "codex wombatprobe question"),
-                                         ("assistant", "codex wombatprobe answer")]
-        assert all(r[0].startswith(f"codex:{self.CODEX_SESSION}:") and r[1] == "codex" for r in rows)
-        assert tuple(cols) == derived.MESSAGE_COLUMNS, "no stray union columns"
+    def test_codex(self, home):
+        def message(role, kind, text):
+            return {"timestamp": "2026-12-01T10:00:01Z", "type": "response_item",
+                    "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}}
 
-    def test_old_table_is_migrated_and_backfilled(self, home):
-        """A table built by the old derivation (stray columns, no Codex rows, no
-        version) loses the stray columns and gets a full pass that adds the rows."""
-        from brain_mcp.recorder import derived, floor_db
+        self._record(home, "codex_rollout", f"rollout-2026-12-01T10-00-00-{SESSION}.jsonl", [
+            {"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": SESSION}},
+            {"type": "response_item", "payload": {"type": "function_call", "role": "assistant", "content": "x"}},
+            message("developer", "input_text", "rules"), message("user", "input_text", "wombatprobe question"),
+            message("assistant", "output_text", "wombatprobe answer")])
+        assert _rows("SELECT agent, role, text FROM messages ORDER BY line_no") == [
+            ("codex", "user", "wombatprobe question"), ("codex", "assistant", "wombatprobe answer")]
+
+    def test_pi_messages_inherit_the_model_across_ticks(self, home):
+        def message(role, text):
+            return {"type": "message", "message": {"role": role, "content": [{"type": "text", "text": text}]}}
+
+        f = self._record(home, "pi_session", f"{SESSION}.jsonl", [
+            {"type": "model_change", "modelId": "m-1"}, message("user", "hi"), message("assistant", "hello")])
+        with open(f, "a") as fh:
+            fh.write(json.dumps(message("assistant", "again")) + "\n")
+        from brain_mcp.recorder.scanner import scan_tick
+        scan_tick(only_lane="pi_session")
+        assert _rows("SELECT model, text FROM messages ORDER BY line_no") == [
+            ("m-1", "hi"), ("m-1", "hello"), ("m-1", "again")]
+
+
+class TestTick:
+    def test_unchanged_files_do_not_open_the_index_one_by_one(self, home, monkeypatch):
+        from brain_mcp.recorder import store
 
         _scan()
-        self._codex_home(home)
-        derived.refresh(rebuild_fts=False)
-        with floor_db.write_conn() as c:
-            c.execute("DELETE FROM derived.messages WHERE agent = 'codex'")
-            c.execute('ALTER TABLE derived.messages ADD COLUMN "\'codex\'" VARCHAR')
-            c.execute("DELETE FROM derived.version")
-        r = derived.refresh(rebuild_fts=False)
-        assert r["full_pass"] is True and r["new_messages"] == 2
-        assert "full_pass" not in derived.refresh(rebuild_fts=False), "only once"
-        with floor_db.read_conn() as c:
-            cols = [x[0] for x in c.execute(
-                "SELECT column_name FROM duckdb_columns() WHERE schema_name = 'derived' "
-                "AND table_name = 'messages'").fetchall()]
-        assert tuple(cols) == derived.MESSAGE_COLUMNS
+        opened = []
+        real = store.sqlite3.connect
+        monkeypatch.setattr(store.sqlite3, "connect", lambda *a, **k: opened.append(1) or real(*a, **k))
+        for _ in range(5):  # five more transcripts, then a tick in which nothing changed
+            shutil.copy(home["origin"], home["origin"].with_name(f"{uuid.uuid4()}.jsonl"))
+        assert _scan()["cc_transcript"] == {"unchanged": 1, "first": 5}
+        opened.clear()
+        assert _scan()["cc_transcript"] == {"unchanged": 6}
+        assert len(opened) == 2, "the lanes, then every known size"
 
-    def test_tiny_slices_give_the_same_messages(self, home, monkeypatch):
-        from brain_mcp.recorder import derived, floor_db
+    def test_record_builds_a_missing_index_from_the_lake(self, home, monkeypatch, capsys):
+        from brain_mcp.recorder import cli, scanner, store
+        from brain_mcp.recorder.paths import db_path
+
+        _append(home, _line("user", "zebracorn"))
+        db_path().unlink()
+        monkeypatch.setattr(scanner, "_lanes", lambda: [])
+        assert cli.main(["record"]) == 0
+        assert json.loads(capsys.readouterr().out)["index"] == {"rebuilt_from_files": 1, "messages": 4}
+        assert len(store.search("zebracorn")) == 1
+
+
+class TestRead:
+    def test_a_cited_message_and_its_neighbours(self, home):
+        from brain_mcp.recorder import api
+
+        _append(home, _line("user", "first zebracorn"), _line("assistant", "y" * 50), _line("user", "last"))
+        c = api.search("zebracorn")["hits"][0]["citation"]
+        got = api.read_messages(c["file"], c["lines"][0], around=1, chars=20)["messages"]
+        assert [m["text"] for m in got[1:]] == ["first zebracorn", "y" * 20 + " …"]
+        assert len(got) == 3 and "error" in api.read_messages(c["file"], 999)
+
+
+class TestShare:
+    def _old(self, home):
+        os.utime(home["origin"], (1, 1))
+
+    def test_a_finished_lake_file_becomes_a_clone_and_survives_its_original(self, home, monkeypatch):
+        from brain_mcp.recorder import share
 
         _scan()
-        self._codex_home(home)
-        monkeypatch.setattr(derived, "_slice_bytes", lambda: 1)  # one line per slice
-        r = derived.refresh(rebuild_fts=True)
-        with floor_db.read_conn() as c:
-            n = c.execute("SELECT count(*), count(DISTINCT msg_id) FROM derived.messages").fetchone()
-        assert r["new_messages"] == n[0] == n[1] == 5, "3 fixture turns + 2 codex, no duplicates"
+        before, inode = _lake(home).read_bytes(), _lake(home).stat().st_ino
+        assert share.share_tick() == {}, "changed less than a day ago"
+        self._old(home)
+        if not share._clone(str(home["origin"]), str(home["home"] / "probe")):
+            pytest.skip("this disk cannot clone files")
+        assert share.share_tick() == {"files": 1, "bytes_now_shared": len(before)}
+        assert _lake(home).stat().st_ino != inode and _lake(home).stat().st_mode & 0o777 == 0o600
+        assert share.share_tick() == {}, "only once"
+        with open(home["origin"], "r+b") as f:
+            f.write(b"XXXX")  # the original is changed in place, then deleted
+        assert _lake(home).read_bytes() == before
+        home["origin"].unlink()
+        assert _lake(home).read_bytes() == before
 
+    def test_a_missing_lake_file_does_not_stop_the_tick(self, home):
+        from brain_mcp.recorder import share
 
-class TestSliceSplitting:
-    def test_out_of_memory_splits_down_to_single_lines(self):
-        import duckdb
-        from brain_mcp.recorder import derived
+        _scan()
+        self._old(home)
+        _lake(home).unlink()
+        assert share.share_tick() == {}
 
-        done = []
+    def test_a_transcript_that_grows_again_is_recorded_as_before(self, home):
+        from brain_mcp.recorder import share
 
-        class Conn:
-            def execute(self, sql, args):
-                ranges = [tuple(args[i:i + 4]) for i in range(0, len(args), 4)]
-                lines = sum(hi - lo + 1 for _, _, lo, hi in ranges)
-                if lines > 2 or any(lo <= 7 <= hi for _, _, lo, hi in ranges):
-                    raise duckdb.OutOfMemoryException("too big")
-                done.extend(ranges)
+        _scan()
+        self._old(home)
+        share.share_tick()
+        _append(home, _line("user", "zebracorn"))
+        assert _lake(home).read_bytes() == home["origin"].read_bytes()
+        assert _rows("SELECT shared FROM files") == [(0,)]
 
-        skipped = []
-        derived._insert_slice(Conn(), "{cond}", [], [("f", 1, 1, 10), ("g", 1, 1, 2)], skipped)
-        covered = sorted((f, n) for f, _, lo, hi in done for n in range(lo, hi + 1))
-        assert covered == [("f", n) for n in range(1, 11) if n != 7] + [("g", 1), ("g", 2)]
-        assert skipped == [{"file_id": "f", "witness_gen": 1, "line_no": 7}]
+    def test_a_different_original_is_never_taken(self, home, monkeypatch):
+        """Same size, other bytes: the scanner sees no change, and the lake must keep what it holds."""
+        from brain_mcp.recorder import share
+
+        _scan()
+        before = _lake(home).read_bytes()
+        home["origin"].write_bytes(before.replace(b"async", b"ASYNC"))
+        self._old(home)
+        share.share_tick()
+        assert _lake(home).read_bytes() == before
+        assert not list(_lake(home).parent.glob(".*")), "no leftover"

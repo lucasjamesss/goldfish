@@ -1,5 +1,5 @@
 """brain-mcp v2 CLI — record · install · uninstall · health · backup · redact ·
-migrate-v1 · doctor · serve.
+doctor · serve.
 
 Every verb prints what it measured. Windows is out of scope for v2.0 (stated,
 not implied). macOS scheduling = LaunchAgent; Linux = systemd user timer.
@@ -20,25 +20,25 @@ LANES = ["cc_transcript", "codex_rollout", "pi_session"]
 PLIST_LABEL = "com.brainmcp.record"
 
 
-def _init() -> None:
-    from .floor_db import init_db
+def _init() -> dict | None:
+    from .store import init_db
 
     ensure_layout(LANES)
-    init_db()
+    return init_db()
 
 
-# ── record: one tick (scan + drain + derived refresh) ─────────────────────────
+# ── record: one tick (drain + scan; the index is updated as they go; then share) ──
 
 def cmd_record(args) -> int:
-    _init()
+    built = _init()
     from .drain import drain_tick
     from .scanner import scan_tick
-    from . import derived
+    from .share import share_tick
 
-    d = drain_tick()
-    s = scan_tick(only_lane=args.lane)
-    r = derived.refresh(rebuild_fts=args.fts if args.fts is not None else None)
-    print(json.dumps({"drain": d, "scan": s, "derived": r}, indent=2, default=str))
+    out = {"drain": drain_tick(), "scan": scan_tick(only_lane=args.lane)}
+    if shared := share_tick():
+        out["share"] = shared
+    print(json.dumps({**({"index": built} if built else {}), **out}, indent=2, default=str))
     return 0
 
 
@@ -151,7 +151,7 @@ def cmd_uninstall(args) -> int:
     return 0
 
 
-# ── health / backup / redact / migrate / doctor / serve ───────────────────────
+# ── health / backup / redact / doctor / serve ───────────────────────
 
 def cmd_health(args) -> int:
     _init()
@@ -211,29 +211,6 @@ def cmd_redact_secrets(args) -> int:
     return 0
 
 
-def cmd_migrate_v1(args) -> int:
-    _init()
-    from .floor_db import write_conn
-    from . import derived
-
-    with write_conn() as c:
-        c.execute(derived.DIALECT_SQL)
-        n = c.execute(
-            "INSERT INTO derived.messages "
-            "SELECT 'v1:'||source||':'||message_id, source, conversation_id, role, model, "
-            "content, CASE WHEN timestamp_is_fallback = 0 THEN msg_timestamp END, "
-            "NULL, NULL, 0, 0 "
-            "FROM read_parquet(?) v "
-            "ANTI JOIN derived.messages m ON m.msg_id = 'v1:'||v.source||':'||v.message_id "
-            "WHERE v.content IS NOT NULL AND length(v.content) > 0",
-            [args.parquet],
-        ).fetchone()
-        total = c.execute("SELECT count(*) FROM derived.messages WHERE msg_id LIKE 'v1:%'").fetchone()[0]
-    print(f"migrated v1 rows now present: {total} (marked v1: — cited as 'derived, raw bytes "
-          f"not held'; floor-backed rows win wherever the source still exists)")
-    return 0
-
-
 def cmd_scan_secrets(args) -> int:
     """Report credentials sitting in the floor. Values are never printed."""
     _init()
@@ -271,9 +248,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="brain-mcp", description="the recorder for your AI conversations")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("record", help="one capture tick: drain spool, scan lanes, refresh index")
+    p = sub.add_parser("record", help="one capture tick: drain spool, scan lanes, update index")
     p.add_argument("--lane", default=None)
-    p.add_argument("--fts", action="store_true", default=None, help="force FTS rebuild")
     p.set_defaults(fn=cmd_record)
 
     p = sub.add_parser("install", help="install capture for an agent + the 60s scheduler")
@@ -302,10 +278,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true", help="actually overwrite (default: dry run)")
     p.add_argument("--reason", default="rotated credential")
     p.set_defaults(fn=cmd_redact_secrets)
-
-    p = sub.add_parser("migrate-v1", help="import v1 all_conversations.parquet (marked v1_derived)")
-    p.add_argument("parquet")
-    p.set_defaults(fn=cmd_migrate_v1)
 
     p = sub.add_parser("scan-secrets", help="find credentials in the floor (values never printed)")
     p.add_argument("--lane", default=None)

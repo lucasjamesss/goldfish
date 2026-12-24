@@ -5,6 +5,7 @@
   goldfish_wiki_lint  -> wiki (health check plus the queue of notes/sessions to ingest)
 
   goldfish_search    -> brain (full transcript history, cited file+line+sha256)
+  goldfish_read      -> brain (a cited message in full, with its neighbours)
   goldfish_context   -> brain (newest sessions: opening ask + latest reply)
   goldfish_remember  -> memory_notes (write a curated, durable note)
   goldfish_recall    -> memory_notes (read/search curated notes)
@@ -17,22 +18,25 @@
                         accumulated so far, as one evolving document)
   goldfish_status    -> health across all backends
 
-brain-mcp and claude-mem each remain independently installable and useful; this
-server does not replace them, it gives a caller one place to ask "what do we
-know" without deciding up front which tier holds the answer.
+brain-mcp remains independently installable and useful; this server gives a caller
+one place to ask "what do we know" without deciding up front which tier holds the
+answer.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.stdio import stdio_server
 
 from . import config
-from . import context_bridge
 from .wiki import CATEGORIES as WIKI_CATEGORIES, WikiStore
 from memory_notes import MemoryStore, Note
 from memory_notes.store import check_name
@@ -128,67 +132,52 @@ _wiki = WikiStore(config.wiki_home())
 def goldfish_search(query: str, agent: Optional[str] = None, limit: int = 10) -> dict[str, Any]:
     """Search full AI conversation history (Claude Code, Codex, etc.) via brain-mcp.
 
-    Every result is a citation (file, line span, sha256) verifiable with the
-    underlying brain-mcp toolset — never a synthesized/paraphrased claim.
+    Every hit is a passage of a real message with its citation (file under ~/.brain, line,
+    sha256 of that line) — never a synthesized/paraphrased claim. goldfish_read(file, line)
+    gives the whole message and the ones around it.
 
     Also matches saved notes (including goldfish_save_chat summaries) under
     "notes" — the only history available to chat apps that keep no transcripts.
     """
-    try:
-        brain_api = _brain_api()
-        # Over-fetch, then let recency break near-ties: a week-old decision should
-        # outrank month-old chatter that happens to share more keywords.
-        result = brain_api.search(query, agent=agent, limit=min(limit * 3, 60))
-        _rerank_by_recency(result, limit)
-    except Exception as e:  # noqa: BLE001 - no brain data must not hide note matches
-        result = {"error": f"transcript search unavailable: {e}"}
-    notes = _search_notes(query, min(limit, 5))
-    pages = _wiki.search(query, limit=3)
-    if pages:
-        result = {"wiki": pages,
-                  "wiki_first": "compiled wiki pages match: open them with goldfish_wiki(page=...) before reading raw hits",
-                  **result}
-    if not notes:
-        return result
+    out: dict[str, Any] = {}
     # Curated notes are hand-picked and current; raw transcript is evidence. Notes go first.
-    return {"notes_first": "curated notes below are the current record; transcript hits are supporting evidence",
-            "notes": notes, **result}
+    if notes := _search_notes(query, min(limit, 3)):
+        out["notes_first"] = ("curated notes are the current record, transcript hits are supporting evidence; "
+                              "whole note: goldfish_recall(name)")
+        out["notes"] = notes
+    if pages := _wiki.search(query, limit=3):
+        out["wiki_first"] = "compiled pages match: open them with goldfish_wiki(page=...) before reading raw hits"
+        out["wiki"] = pages
+    try:
+        found = _brain_api().search(query, agent=agent, limit=limit, chars=EXCERPT_CHARS)
+    except Exception as e:  # noqa: BLE001 - no brain data must not hide note matches
+        return {**out, "error": f"transcript search unavailable: {e}"}
+    if found["abstained"]:
+        return {**out, **{k: found[k] for k in ("abstained", "reason", "coverage", "hint", "hits")}}
+    cov = found["coverage"]
+    out["searched"] = f"{cov['rows']} messages, {cov['time_range'][0][:10]} to {cov['time_range'][1][:10]}"
+    if found["unmeasured"]:
+        out["unmeasured"] = found["unmeasured"]
+    out["hits"] = [{"excerpt": h["excerpt"], "file": h["citation"]["file"], "line": h["citation"]["lines"][0],
+                    "sha256": h["citation"]["sha256"], "by": f"{h['citation']['agent']} {h['citation']['role']}",
+                    "ts": h["citation"]["ts"]} for h in found["hits"]]
+    return {"abstained": False, **out}
 
 
-RECENCY_HALF_LIFE_DAYS = 21
+EXCERPT_CHARS = 420
 
 
-def _rerank_by_recency(result: dict[str, Any], limit: int) -> None:
-    hits = result.get("hits")
-    if not isinstance(hits, list) or not hits:
-        return
-    now = datetime.now(timezone.utc)
-
-    def adjusted(h: dict[str, Any]) -> float:
-        rank = float(h.get("rank") or 0)
-        try:
-            ts = datetime.fromisoformat(str(h["citation"]["ts"]).replace(" ", "T"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            age = max((now - ts).total_seconds() / 86400, 0)
-        except Exception:  # noqa: BLE001 - undated hit keeps its plain rank, halved
-            return rank * 0.5
-        # Keyword rank still counts for half; the other half decays with age.
-        return rank * (0.5 + 0.5 * 0.5 ** (age / RECENCY_HALF_LIFE_DAYS))
-
-    for h in hits:
-        h["recency_rank"] = round(adjusted(h), 3)
-    hits.sort(key=lambda h: h["recency_rank"], reverse=True)
-    result["hits"] = hits[:limit]
-    if result.get("ranker"):
-        result["ranker"] = f"{result['ranker']} + recency (half-life {RECENCY_HALF_LIFE_DAYS}d)"
+@mcp.tool(title="Read a cited message in full, with its neighbours", annotations={"readOnlyHint": True})
+def goldfish_read(file: str, line: int, around: int = 1, max_chars: int = 6000) -> dict[str, Any]:
+    """The message behind a goldfish_search hit (its `file` and `line`) and the `around`
+    messages before and after it in that session. Each is cut at `max_chars`."""
+    return _brain_api().read_messages(file, line, around=around, chars=max_chars)
 
 
 def _brain_api():
     """brain's API, or RuntimeError when there's no transcript DB to read.
 
-    Chat-app-only installs (Claude Desktop) never create the DB, and brain's
-    read path waits up to 90s on a missing file as if it were locked.
+    Chat-app-only installs (Claude Desktop) never create the DB.
     """
     try:
         from brain_mcp.recorder import api as brain_api
@@ -196,7 +185,8 @@ def _brain_api():
     except ImportError:
         raise RuntimeError("brain-mcp not installed — see packages/brain in the goldfish repo") from None
     if not db_path().exists():
-        raise RuntimeError("no transcript history on this machine (only Claude Code / Codex sessions are recorded)")
+        raise RuntimeError("no transcript index on this machine (only Claude Code / Codex sessions are recorded; "
+                           "after an install or upgrade the recorder's first tick builds it in a few minutes)")
     return brain_api
 
 
@@ -222,7 +212,28 @@ def _search_notes(query: str, limit: int) -> list[dict[str, Any]]:
     scored.sort(key=lambda t: (t[0], t[1], _neg_date(t[2].updated)))
     return [{"name": n.name, "type": n.type, "description": n.description, "updated": n.updated,
              **({"superseded_by": n.superseded_by} if n.superseded_by else {}),
-             "body": n.body} for _, _, n in scored[:limit]]
+             "excerpt": _best_passage(n.body, words)} for _, _, n in scored[:limit]]
+
+
+def _best_passage(body: str, words: list[str], chars: int = 500) -> str:
+    """The run of whole lines, about `chars` long, that holds most of the words."""
+    if len(body) <= chars:
+        return body
+    lines = [x for x in body.splitlines() if x.strip()]
+    best, passage = -1, ""
+    for i in range(len(lines)):
+        run = lines[i]
+        for more in lines[i + 1:]:
+            if len(run) + len(more) >= chars:
+                break
+            run += "\n" + more
+        found = sum(w in run.lower() for w in words)
+        if found > best:
+            best, passage = found, run
+    if len(passage) > chars:  # one long line: start near its first match
+        at = min((i for w in words if (i := passage.lower().find(w)) >= 0), default=0)
+        passage = passage[max(0, at - 80):][:chars]
+    return passage + " …"
 
 
 _NOTE_STOP = frozenset("the and for with that this what when where which who how was were are did does has have "
@@ -239,24 +250,11 @@ def _neg_date(d: str) -> int:
 @mcp.tool(title="Recent sessions: what we have been doing", annotations={"readOnlyHint": True})
 def goldfish_context(limit: int = 5) -> dict[str, Any]:
     """Newest Claude Code / Codex sessions from the transcript recorder, each with its
-    opening ask and latest reply. Old claude-mem summaries, if that archive still
-    exists, are appended and labelled as archive."""
-    out: dict[str, Any] = {}
+    opening ask and latest reply."""
     try:
-        out["sessions"] = _brain_api().session_digests(limit=limit)["sessions"]
-        out["available"] = True
-    except Exception as e:  # noqa: BLE001 - surface backend failure, keep the archive path
-        out["available"] = False
-        out["reason"] = f"transcript recorder unavailable: {e}"
-    db = config.claude_mem_db()
-    if context_bridge.is_available(db):
-        fresh = context_bridge.freshness(db)
-        out["claude_mem_archive"] = {
-            "note": "goldfish reads recent context from the transcript recorder; these claude-mem summaries are an archive, not recent context",
-            "newest_summary": fresh.get("newest_summary"),
-            "summaries": context_bridge.recent_session_summaries(db, limit=min(limit, 3)),
-        }
-    return out
+        return {"sessions": _brain_api().session_digests(limit=limit)["sessions"], "available": True}
+    except Exception as e:  # noqa: BLE001 - surface backend failure
+        return {"available": False, "reason": f"transcript recorder unavailable: {e}"}
 
 
 @mcp.tool(title="Write a curated, durable memory note")
@@ -487,12 +485,6 @@ def goldfish_status() -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001 - surface any backend failure as status, not a crash
         status["brain"] = {"ok": False, "error": str(e)}
 
-    db = config.claude_mem_db()
-    # goldfish no longer reads claude-mem for recent context. Its DB, if present, is
-    # an archive: report it, but a missing archive is not a health failure.
-    status["claude_mem"] = {"retired": True, "archive_present": context_bridge.is_available(db),
-                            "db_path": str(db)}
-
     notes = _store.list()
     status["memory_notes"] = {"ok": True, "count": len(notes), "root": str(_store.root),
                               "superseded": sum(1 for n in notes if n.superseded_by)}
@@ -510,16 +502,65 @@ WRITE_TOOLS = ("goldfish_remember", "goldfish_save_chat", "goldfish_wiki_write",
 
 def apply_read_only() -> None:
     """Drop the write tools when GOLDFISH_READ_ONLY=1 (e.g. for a chat app that should only read)."""
-    import os
-
     if os.environ.get("GOLDFISH_READ_ONLY", "").strip().lower() in ("1", "true", "yes"):
         for name in WRITE_TOOLS:
             mcp.remove_tool(name)
 
 
-def main() -> None:
+async def serve_socket(path: Path) -> None:
+    """One process for every client on this machine: each connection is its own MCP session,
+    in the same newline-delimited JSON as stdio, so `nc -U <path>` is a complete client-side
+    server command. The socket is a file only this user can open; nothing listens on a network."""
+
+    class Out:
+        def __init__(self, writer: asyncio.StreamWriter):
+            self.writer = writer
+
+        async def write(self, text: str) -> None:
+            self.writer.write(text.encode())
+
+        async def flush(self) -> None:
+            await self.writer.drain()
+
+    async def session(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        low = mcp._lowlevel_server
+        try:
+            async with stdio_server(reader, Out(writer)) as (read, write):
+                await low.run(read, write, low.create_initialization_options())
+        except* (ConnectionError, BrokenPipeError):
+            pass  # the client went away
+        finally:
+            writer.close()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and not path.is_socket():
+        raise SystemExit(f"{path} exists and is not a socket")
+    import fcntl  # not on Windows, which has no use for this function
+
+    # The lock lives as long as the process, so of several started at once one serves, and a socket
+    # file found by the one that holds it was left behind by a server that has stopped.
+    lock = open(f"{path}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(f"goldfish already serves {path}") from None
+    path.unlink(missing_ok=True)
+    old = os.umask(0o177)
+    try:
+        listener = await asyncio.start_unix_server(session, path, limit=64 * 1024 * 1024)
+    finally:
+        os.umask(old)
+    with lock:
+        async with listener:
+            await listener.serve_forever()
+
+
+def main(socket: str | None = None) -> None:
     apply_read_only()
-    mcp.run()
+    if socket:
+        asyncio.run(serve_socket(Path(socket).expanduser()))
+    else:
+        mcp.run()
 
 
 if __name__ == "__main__":

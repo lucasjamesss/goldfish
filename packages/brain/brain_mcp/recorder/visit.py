@@ -9,7 +9,7 @@ Invariants (preflight-proven):
   - only complete lines are consumed; a torn trailing line waits (newline-atomicity)
   - rewrite/truncation detected by prefix-sha → new GENERATION file, old kept
   - captured_at NOT NULL, ever (the 89/89 lesson)
-  - DuckDB is touched open-write-close per batch (P2)
+  - the index takes one short transaction per chunk, so searches never wait for it
 """
 
 from __future__ import annotations
@@ -20,22 +20,14 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import manifest
-from .floor_db import write_conn
+from . import manifest, store
 from .machine import machine_id
+from .messages import Parser
 from .paths import lake_file
 
 
 def _sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
-
-
-def file_identity(lane: str, agent: str, session: str) -> str:
-    """Identity is (machine, lane, session) — the session uuid is the invariant
-    (gravity's 'thing' lesson). Hook and scanner MUST converge on one identity
-    even though the hook doesn't know the origin path; abs_path is informational
-    and upgraded when the scanner sees the real file."""
-    return _sha256(f"{machine_id()}:{lane}:{session}".encode())[:32]
 
 
 def _event_time(raw: bytes) -> str | None:
@@ -50,14 +42,6 @@ def _event_time(raw: bytes) -> str | None:
     return None
 
 
-def _decode(raw: bytes) -> tuple[str, bool]:
-    """UTF-8 with honesty: DuckDB VARCHAR must be valid UTF-8; the lake object stays byte-exact."""
-    try:
-        return raw.decode("utf-8"), False
-    except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace"), True
-
-
 def split_complete_lines(chunk: bytes) -> tuple[list[bytes], bytes]:
     """Complete lines (keepends) + the torn trailing remainder (not consumed)."""
     if not chunk:
@@ -66,20 +50,6 @@ def split_complete_lines(chunk: bytes) -> tuple[list[bytes], bytes]:
     if lines and not lines[-1].endswith(b"\n"):
         return lines[:-1], lines[-1]
     return lines, b""
-
-
-def get_state(lane: str, session: str) -> dict | None:
-    with write_conn() as c:  # write_conn: state reads happen inside writer ticks
-        row = c.execute(
-            "SELECT file_id, witness_gen, last_size, last_offset, last_line_no, prefix_sha256 "
-            "FROM floor.ingest_state s JOIN floor.files f USING (file_id) "
-            "WHERE f.lane = ? AND f.session_hint = ?",
-            [lane, session],
-        ).fetchone()
-    if not row:
-        return None
-    keys = ["file_id", "witness_gen", "last_size", "last_offset", "last_line_no", "prefix_sha256"]
-    return dict(zip(keys, row))
 
 
 def ingest_chunk(
@@ -94,12 +64,13 @@ def ingest_chunk(
     base_line_no: int,
     captured_at: str,
     source: str,  # 'scan' | 'hook-delta' | 'hook-final'
+    prefix=None,  # hashlib object over bytes [0, base_offset), when the caller has just read them
 ) -> int:
-    """Append complete lines from `chunk` to the lake + manifest + DuckDB. Returns lines applied.
+    """Append complete lines from `chunk` to the lake + manifest + index. Returns lines applied.
 
     Order of durability (store-and-forward): lake append FIRST, manifest SECOND,
-    DuckDB LAST (cache). A crash between steps re-applies idempotently: the lake
-    append is guarded by the length check; DuckDB inserts are PK-idempotent.
+    index LAST (cache). A crash between steps re-applies idempotently: the lake
+    append is guarded by the length check; index inserts ignore rows they have.
     """
     lines, torn = split_complete_lines(chunk)
     if not lines:
@@ -143,68 +114,34 @@ def ingest_chunk(
         }
     )
 
-    fid = file_identity(lane, agent, session)
-    rows = []
-    off = base_offset
-    for i, raw_nl in enumerate(lines):
-        raw = raw_nl.rstrip(b"\n").rstrip(b"\r")
-        text, replaced = _decode(raw)
-        rows.append(
-            (
-                fid, gen, off, base_line_no + 1 + i, text, _sha256(raw), len(raw_nl),
-                replaced, lane, agent, _event_time(raw), captured_at,
-            )
-        )
-        off += len(raw_nl)
-
     new_size = base_offset + len(body)
-    prefix_sha = _sha256_lake_prefix(lf, new_size)
-    with write_conn() as c:
-        c.execute(
-            "INSERT INTO floor.files VALUES (?,?,?,?,?,?, now()) ON CONFLICT DO NOTHING",
-            [fid, machine_id(), agent, lane, origin_path, session],
-        )
-        # upgrade placeholder provenance once a real origin path is known
-        if not origin_path.startswith("spool://"):
-            c.execute(
-                "UPDATE floor.files SET abs_path = ? WHERE file_id = ? AND abs_path LIKE 'spool://%'",
-                [origin_path, fid],
-            )
-        c.executemany(
-            "INSERT INTO floor.raw_lines VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-            rows,
-        )
-        c.execute(
-            "INSERT INTO floor.ingest_state VALUES (?,?,?,?,?,?, now()) "
-            "ON CONFLICT (file_id) DO UPDATE SET witness_gen=excluded.witness_gen, "
-            "last_size=excluded.last_size, last_offset=excluded.last_offset, "
-            "last_line_no=excluded.last_line_no, prefix_sha256=excluded.prefix_sha256, updated_at=now()",
-            [fid, gen, new_size, new_size, base_line_no + len(lines), prefix_sha],
-        )
-        c.execute(
-            "INSERT INTO floor.witnesses VALUES (?, now(), ?, NULL, ?, NULL, ?)",
-            [fid, new_size, "first" if base_offset == 0 else "append", len(lines)],
-        )
+    if prefix is None:
+        prefix = _hash_file(lf, base_offset)
+    prefix.update(body)
+    with store.write_conn() as c:
+        model = c.execute("SELECT model FROM messages WHERE session_id = ? AND model IS NOT NULL "
+                          "ORDER BY id DESC LIMIT 1", (session,)).fetchone() if agent == "pi" else None
+        store.add_messages(c, lane, session, gen, Parser(agent, *(model or ())),
+                           ((base_line_no + 1 + i, captured_at, raw) for i, raw in enumerate(lines)))
+        store.save_state(c, lane, session, agent, origin_path, gen, new_size, base_line_no + len(lines),
+                         prefix.hexdigest(), captured_at)
     return len(lines)
 
 
-def _sha256_lake_prefix(lf: Path, upto: int) -> str:
+def _hash_file(path: Path, upto: int):
+    """hashlib object over the first `upto` bytes."""
     h = hashlib.sha256()
-    with open(lf, "rb") as f:
-        remaining = upto
-        while remaining > 0:
-            b = f.read(min(1 << 20, remaining))
-            if not b:
-                break
+    with open(path, "rb") as f:
+        while upto > 0 and (b := f.read(min(1 << 20, upto))):
             h.update(b)
-            remaining -= len(b)
-    return h.hexdigest()
+            upto -= len(b)
+    return h
 
 
 def visit_origin(lane: str, agent: str, origin: Path, session: str) -> str:
     """One scanner visit to one origin file. Returns the growth verdict."""
     st = origin.stat()
-    state = get_state(lane, session)
+    state = store.get_state(lane, session)
     captured_at = datetime.now(timezone.utc).isoformat()
 
     if state is None:
@@ -217,26 +154,15 @@ def visit_origin(lane: str, agent: str, origin: Path, session: str) -> str:
         )
         return "first"
 
-    gen, last_off, last_ln = state["witness_gen"], state["last_offset"], state["last_line_no"]
+    gen, last_off, last_ln = state["gen"], state["offset"], state["line_no"]
 
-    if st.st_size == state["last_size"]:
+    if st.st_size == last_off:
         return "unchanged"
 
     # prefix check: did the bytes we already hold still hash the same in the ORIGIN?
-    prefix_ok = False
-    if st.st_size >= last_off:
-        h = hashlib.sha256()
-        with open(origin, "rb") as f:
-            remaining = last_off
-            while remaining > 0:
-                b = f.read(min(1 << 20, remaining))
-                if not b:
-                    break
-                h.update(b)
-                remaining -= len(b)
-        prefix_ok = h.hexdigest() == state["prefix_sha256"]
+    prefix = _hash_file(origin, last_off) if st.st_size >= last_off else None
 
-    if st.st_size < last_off or not prefix_ok:
+    if prefix is None or prefix.hexdigest() != state["prefix_sha256"]:
         # rewrite/truncation (the proven silent-stop defect, fixed): new generation, keep the old
         new_gen = gen + 1
         with open(origin, "rb") as f:
@@ -254,6 +180,6 @@ def visit_origin(lane: str, agent: str, origin: Path, session: str) -> str:
     n = ingest_chunk(
         lane=lane, agent=agent, session=session, origin_path=str(origin),
         chunk=chunk, gen=gen, base_offset=last_off, base_line_no=last_ln,
-        captured_at=captured_at, source="scan",
+        captured_at=captured_at, source="scan", prefix=prefix,
     )
     return "append" if n else "torn-wait"
