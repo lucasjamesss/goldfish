@@ -1,4 +1,4 @@
-# goldfish
+<h1><img src=".github/banner.png" width="100%" alt="goldfish: memory for coding agents, kept on your own machine"></h1>
 
 [![CI](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml/badge.svg)](https://github.com/lucasjamesss/goldfish/actions/workflows/ci.yml)
 
@@ -349,3 +349,7 @@ Ideas and bug reports are welcome as issues.
 goldfish's own code is MIT licensed, see [LICENSE](LICENSE). brain-mcp (MIT, by Mordechai Potash)
 is vendored under `packages/` with its own license. [ATTRIBUTION.md](ATTRIBUTION.md) lists the
 upstream version and local changes.
+
+---
+
+Made by [Lucas James](https://github.com/lucasjamesss), co-founder of [autyr](https://autyr.com).
