@@ -138,7 +138,7 @@ ln -s ~/.local/share/goldfish/integrations/skills/wiki-ingest ~/.claude/skills/w
 ### One command (macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lucasjamesss/goldfish/cc85c18884a728832497f2479c64de62f241db51/install.sh | GOLDFISH_REF=cc85c18884a728832497f2479c64de62f241db51 bash
+curl -fsSL https://raw.githubusercontent.com/lucasjamesss/goldfish/459142e3b672590ba46a246cf3a1b712c32ba12b/install.sh | GOLDFISH_REF=459142e3b672590ba46a246cf3a1b712c32ba12b bash
 ```
 
 The command is pinned to one commit, so later pushes to this repository cannot change what it
